@@ -10,7 +10,7 @@
  * VOLUME_QUERY_SETTINGS doc comment for the full writeup.
  */
 
-import { buildVolumeQuery } from '../queryBuilder';
+import { buildCountQuery, buildVolumeQuery } from '../queryBuilder';
 import { DEFAULT_QUERY_TIMEOUT_SECONDS } from '../settings';
 import { EMPTY_COLUMN_MAPPING, LogsQueryState, SourceConfig } from '../../types';
 
@@ -23,6 +23,34 @@ const config: SourceConfig = {
 };
 
 const state: LogsQueryState = { search: '', filters: [], rawSql: '', useRawSql: false, limit: 200, columns: [] };
+
+describe('buildCountQuery (no-time data views)', () => {
+  const noTime: SourceConfig = { ...config, columns: { ...EMPTY_COLUMN_MAPPING } };
+  it('is one count() with no bucketing or time condition', () => {
+    const sql = buildCountQuery(noTime, state);
+    expect(sql).toContain('SELECT count() AS count');
+    expect(sql).toContain('FROM');
+    expect(sql).not.toContain('GROUP BY');
+    expect(sql).not.toContain('$__fromTime');
+  });
+  it('carries the filters', () => {
+    const sql = buildCountQuery(noTime, {
+      ...state,
+      filters: [{ id: 'f', field: 'a', op: '=', value: 'x' }],
+    });
+    expect(sql).toContain("'x'");
+  });
+});
+
+describe('buildVolumeQuery millisecond buckets (round 2 #21)', () => {
+  it('casts to DateTime64(3) so sub-second buckets exist', () => {
+    const sql = buildVolumeQuery(config, state, {
+      interval: { unit: 'MILLISECOND', value: 10 },
+      breakdown: { kind: 'none' },
+    });
+    expect(sql).toContain('toStartOfInterval(toDateTime64(ts, 3), INTERVAL 10 MILLISECOND) AS time');
+  });
+});
 
 describe('buildVolumeQuery execution guardrail', () => {
   it('throws on timeout instead of silently truncating the aggregation', () => {
@@ -54,7 +82,7 @@ describe('buildVolumeQuery execution guardrail', () => {
     expect(sql).toContain('max_execution_time = 5');
   });
 
-  it('carries no rows-read cap — counting rows is this query\'s job, so a cap only truncates the count', () => {
+  it("carries no rows-read cap — counting rows is this query's job, so a cap only truncates the count", () => {
     const sql = buildVolumeQuery(config, state, {
       interval: { unit: 'MINUTE', value: 1 },
       breakdown: { kind: 'none' },

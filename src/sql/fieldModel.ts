@@ -15,6 +15,8 @@ export interface FieldModel {
    *  entries so it survives the columnCache and stays available for parseTupleElements() even on
    *  a cache hit, where the original system.columns rows aren't re-fetched. */
   rawType?: string;
+  /** Set only by the plugin's own computed fields (e.g. APM virtual fields): sqlExpr is code, emitted as is, never quoted as a name. */
+  trustedExpr?: boolean;
 }
 
 /** Strip ClickHouse type wrappers and infer a semantic FieldType. */
@@ -101,6 +103,16 @@ function splitTopLevel(s: string): string[] {
   return parts;
 }
 
+/** Value type of a `Map(K, V)` type string (`Map(LowCardinality(String), String)` → `String`); undefined otherwise. */
+export function mapValueType(chType: string | undefined): string | undefined {
+  const match = /^Map\((.*)\)$/s.exec((chType ?? '').trim());
+  if (!match) {
+    return undefined;
+  }
+  const parts = splitTopLevel(match[1]);
+  return parts.length === 2 ? parts[1].trim() : undefined;
+}
+
 /** Parses exactly one Tuple(...) level into its element name/type pairs, without recursing into
  *  nested Tuple elements — the building block parseTupleElements recurses on top of. */
 function parseTupleLevel(chType: string): Array<{ name: string; type: string }> {
@@ -115,9 +127,10 @@ function parseTupleLevel(chType: string): Array<{ name: string; type: string }> 
       // unnamed element's type never has that identifier-then-space shape at its very start
       // (e.g. "Nullable(String)" has no space before its "(") — so this correctly falls through
       // to the positional case for unnamed elements.
-      const nameMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s+(.+)$/.exec(trimmed);
+      // ClickHouse backtick-quotes names that are not bare identifiers (`service.name` String).
+      const nameMatch = /^([A-Za-z_][A-Za-z0-9_]*|`(?:[^`\\]|``|\\.)+`)\s+(.+)$/s.exec(trimmed);
       if (nameMatch) {
-        return { name: nameMatch[1], type: nameMatch[2].trim() };
+        return { name: unquoteIdent(nameMatch[1]), type: nameMatch[2].trim() };
       }
       return { name: String(i + 1), type: trimmed };
     })
@@ -216,4 +229,55 @@ export function parseJsonTypedPaths(chType: string): Array<{ path: string; type:
     paths.push({ path: unquoteIdent(nameMatch[1]), type });
   }
   return paths;
+}
+
+const CONTAINER_FIELD_TYPES: ReadonlySet<FieldType> = new Set(['map', 'json', 'tuple', 'array']);
+
+/** Whether a field can split the histogram (a single scalar per row — not a whole Map/JSON/Tuple/
+ *  Array container). Shared by the breakdown picker and the field stats popover action. */
+export function isBreakdownField(field: FieldModel): boolean {
+  return !CONTAINER_FIELD_TYPES.has(field.type);
+}
+
+/** An integer ClickHouse type: its signedness and width. */
+export interface IntSpec {
+  unsigned: boolean;
+  bits: number;
+}
+
+/** The integer spec of a ClickHouse type string (`Nullable`/`LowCardinality` wrappers stripped), else undefined. */
+export function integerSpec(chType: string | undefined): IntSpec | undefined {
+  let t = (chType ?? '').trim();
+  for (let m = /^(?:Nullable|LowCardinality)\((.*)\)$/.exec(t); m; m = /^(?:Nullable|LowCardinality)\((.*)\)$/.exec(t)) {
+    t = m[1].trim();
+  }
+  const m = /^(U?)Int(8|16|32|64|128|256)$/.exec(t);
+  return m ? { unsigned: m[1] === 'U', bits: Number(m[2]) } : undefined;
+}
+
+/** A whole-number literal that fits the type ("5", "-3"; no sign for unsigned; no decimals or exponent). */
+export function isIntegerLiteral(v: string, spec: IntSpec): boolean {
+  const t = v.trim();
+  if (!/^-?\d{1,80}$/.test(t)) {
+    return false;
+  }
+  const n = BigInt(t);
+  const lo = spec.unsigned ? BigInt(0) : -(BigInt(1) << BigInt(spec.bits - 1));
+  const hi = (BigInt(1) << BigInt(spec.unsigned ? spec.bits : spec.bits - 1)) - BigInt(1);
+  return n >= lo && n <= hi;
+}
+
+/** Message for a value an integer field cannot hold, or null. */
+export function integerValueError(v: string, spec: IntSpec): string | null {
+  const t = v.trim();
+  if (t === '' || isIntegerLiteral(t, spec)) {
+    return null;
+  }
+  if (spec.unsigned && /^-\d+$/.test(t)) {
+    return `"${t}" is negative; this field is unsigned`;
+  }
+  if (/^-?\d+$/.test(t)) {
+    return `"${t}" is out of range for this field`;
+  }
+  return `"${t}" is not a whole number; this field is an integer`;
 }

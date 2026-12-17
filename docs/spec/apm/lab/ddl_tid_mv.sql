@@ -1,0 +1,1 @@
+CREATE MATERIALIZED VIEW otel.otel_traces_trace_id_ts_mv TO otel.otel_traces_trace_id_ts\n(\n    `TraceId` String,\n    `Start` DateTime64(9),\n    `End` DateTime64(9)\n)\nAS SELECT\n    TraceId,\n    min(Timestamp) AS Start,\n    max(Timestamp) AS End\nFROM otel.otel_traces\nWHERE TraceId != \'\'\nGROUP BY TraceId

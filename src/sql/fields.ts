@@ -1,5 +1,7 @@
 import { SourceConfig } from '../types';
-import { FieldModel } from './fieldModel';
+import { FieldModel, IntSpec, integerSpec } from './fieldModel';
+import type { TextIndexInfo } from './textIndex';
+import { jsonPathField } from './jsonPaths';
 import { looksLikeMapAccessor, quoteString } from './queryBuilder';
 
 export type FieldKind = 'text' | 'exact' | 'map' | 'json';
@@ -7,6 +9,16 @@ export type FieldKind = 'text' | 'exact' | 'map' | 'json';
 export interface ResolvedField {
   sqlExpr: string;
   kind: FieldKind;
+  /** Set for a discovered JSON path holding an array: compiled as "any element matches" (kql/toSql.ts). */
+  array?: boolean;
+  /** A JSON path read bare: each row's value has its own type (mixed types, lists of objects). */
+  dynamic?: boolean;
+  /** True for a whole native JSON column (not one of its paths). */
+  jsonContainer?: boolean;
+  /** Set when the field's ClickHouse type is an integer: a non-integer literal must never be compared to it directly. */
+  integer?: IntSpec;
+  /** The plugin's own computed expression (FieldModel.trustedExpr): emitted as is, not quoted as a name. */
+  trustedExpr?: boolean;
 }
 
 /**
@@ -38,13 +50,19 @@ export interface FieldIndex {
    *  on-demand key browse (SearchBar.tsx) needs to resolve even when that exact key never made it
    *  into `fields`. */
   mapColumns: FieldModel[];
+  /** Native JSON *container* columns (source === 'column', type === 'json'). Backs resolveField's
+   *  `<jsonColumn>.<path>` fallback: a path missing from the (sampled or still loading) list resolves anyway. */
+  jsonColumns: FieldModel[];
+  /** Text skip indexes found on the table (sql/textIndex.ts); absent = none known. */
+  textIndexes?: TextIndexInfo[];
 }
 
-export function buildFieldIndex(fields: FieldModel[]): FieldIndex {
+export function buildFieldIndex(fields: FieldModel[], textIndexes?: TextIndexInfo[]): FieldIndex {
   const bySqlExpr = new Map<string, FieldModel>();
   const byName = new Map<string, FieldModel>();
   const byDisplayName = new Map<string, FieldModel>();
   const mapColumns: FieldModel[] = [];
+  const jsonColumns: FieldModel[] = [];
   for (const field of fields) {
     bySqlExpr.set(field.sqlExpr, field);
     byName.set(field.name.toLowerCase(), field);
@@ -58,8 +76,13 @@ export function buildFieldIndex(fields: FieldModel[]): FieldIndex {
     if (field.source === 'column' && field.type === 'map') {
       mapColumns.push(field);
     }
+    if (field.source === 'column' && field.type === 'json') {
+      jsonColumns.push(field);
+    }
   }
-  return { bySqlExpr, byName, byDisplayName, mapColumns };
+  return textIndexes && textIndexes.length > 0
+    ? { bySqlExpr, byName, byDisplayName, mapColumns, jsonColumns, textIndexes }
+    : { bySqlExpr, byName, byDisplayName, mapColumns, jsonColumns };
 }
 
 /**
@@ -80,6 +103,27 @@ function matchMapKeyPath(rawField: string, mapColumns: FieldModel[]): { column: 
     }
   }
   return best;
+}
+
+/** ResolvedField of a discovered field. */
+function resolvedOf(field: FieldModel, config: SourceConfig): ResolvedField {
+  const out: ResolvedField = { sqlExpr: field.sqlExpr, kind: kindForField(field, config) };
+  if (field.source === 'json' && field.type === 'array') {
+    out.array = true;
+  } else if (field.source === 'json' && field.rawType?.startsWith('Dynamic')) {
+    out.dynamic = true;
+  }
+  if (field.source === 'column' && field.type === 'json') {
+    out.jsonContainer = true;
+  }
+  const integer = integerSpec(field.rawType);
+  if (integer && !out.array) {
+    out.integer = integer;
+  }
+  if (field.trustedExpr) {
+    out.trustedExpr = true;
+  }
+  return out;
 }
 
 function kindForField(field: FieldModel, config: SourceConfig): FieldKind {
@@ -107,7 +151,7 @@ export function resolveField(rawField: string, config: SourceConfig, index?: Fie
   if (index) {
     const bySqlExpr = index.bySqlExpr.get(raw);
     if (bySqlExpr) {
-      return { sqlExpr: bySqlExpr.sqlExpr, kind: kindForField(bySqlExpr, config) };
+      return resolvedOf(bySqlExpr, config);
     }
     // Full displayName match ("ResourceAttributes.http.method") — unlike a bare key, this names
     // its source column explicitly, so it resolves for every source including Map. This is what
@@ -115,7 +159,7 @@ export function resolveField(rawField: string, config: SourceConfig, index?: Fie
     // suggestion always resolves back to the same field it showed.
     const byDisplayName = index.byDisplayName.get(f);
     if (byDisplayName) {
-      return { sqlExpr: byDisplayName.sqlExpr, kind: kindForField(byDisplayName, config) };
+      return resolvedOf(byDisplayName, config);
     }
     const byName = index.byName.get(f);
     // Map fields are deliberately excluded from bare-name resolution — typing a bare/dotted
@@ -125,7 +169,7 @@ export function resolveField(rawField: string, config: SourceConfig, index?: Fie
     // resolve a Map field. JSON/column fields keep name-based resolution — JSON's dotted sqlExpr
     // already matches what a user would naturally type, so it's not a guess in the same sense.
     if (byName && byName.source !== 'map') {
-      return { sqlExpr: byName.sqlExpr, kind: kindForField(byName, config) };
+      return resolvedOf(byName, config);
     }
 
     // `<mapColumn>.<key>` — the natural dotted form the search bar's dot-drilldown autocomplete
@@ -139,6 +183,14 @@ export function resolveField(rawField: string, config: SourceConfig, index?: Fie
     const mapKeyMatch = matchMapKeyPath(raw, index.mapColumns);
     if (mapKeyMatch) {
       return { sqlExpr: `${mapKeyMatch.column.name}[${quoteString(mapKeyMatch.key)}]`, kind: 'map' };
+    }
+
+    // `<jsonColumn>.<path>` for a path discovery has not listed (the list is a row sample on a big
+    // table, or still loading): read as a bare dynamic path, which works whether or not the path
+    // is listed. quoteDottedPath backtick-quotes every segment, so the text cannot leave the identifier.
+    const jsonMatch = matchMapKeyPath(raw, index.jsonColumns ?? []);
+    if (jsonMatch && /^[^\s`'";\\]+$/.test(jsonMatch.key)) {
+      return resolvedOf(jsonPathField(jsonMatch.column.name, jsonMatch.key), config);
     }
   }
 

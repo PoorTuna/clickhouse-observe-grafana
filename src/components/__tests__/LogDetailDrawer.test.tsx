@@ -69,11 +69,11 @@ describe('LogDetailDrawer blocking states', () => {
   // Regression coverage for the "only underscored fields show" bug: the panel body must never
   // render `row`'s narrow grid columns as if they were the complete field list — it either shows
   // real (fully hydrated + field-discovered) data, a loading state, or an error with Retry.
-  it('blocks the panel body on a spinner, not a partial field list, while detailRow is unhydrated', () => {
+  it('while detailRow is unhydrated, shows the grid values with an explicit pending marker (not a bare partial list)', () => {
     render(<LogDetailDrawer {...baseProps} detailRow={undefined} />);
 
-    expect(screen.getByText(/loading all fields/i)).toBeInTheDocument();
-    expect(screen.queryByText(TRACE_ID)).not.toBeInTheDocument();
+    expect(screen.getByTestId('doc-fields-pending')).toBeInTheDocument();
+    expect(screen.getByText(/loading remaining fields/i)).toBeInTheDocument();
   });
 
   it('blocks the panel body while field discovery is still loading, even once detailRow has landed', () => {
@@ -115,6 +115,29 @@ describe('LogDetailDrawer blocking states', () => {
     expect(screen.queryByText(TRACE_ID)).not.toBeInTheDocument();
   });
 
+  // R5-JSON: "JSON fields sometimes fail when loading the full log" — one JSON column's path lookup
+  // failing (a timeout) used to replace the whole document with the discovery error.
+  it('renders the document, JSON flattened, when only a JSON column path discovery failed', () => {
+    const withPayload = { ...row, Payload: { request: { ms: 503 } } };
+    render(
+      <LogDetailDrawer
+        {...baseProps}
+        row={withPayload}
+        detailRow={withPayload}
+        fieldsLoading={false}
+        fieldsError="Field discovery failed for: Payload. Some JSON attribute fields may be missing."
+        fields={[
+          { id: 'col:TraceId', name: 'TraceId', displayName: 'TraceId', sqlExpr: 'TraceId', type: 'string', source: 'column' },
+          { id: 'col:Payload', name: 'Payload', displayName: 'Payload', sqlExpr: 'Payload', type: 'json', source: 'column' },
+        ]}
+      />
+    );
+
+    expect(screen.queryByText(/field discovery failed/i)).not.toBeInTheDocument();
+    expect(screen.getByText(TRACE_ID)).toBeInTheDocument();
+    expect(screen.getByText('503')).toBeInTheDocument();
+  });
+
   // Regression coverage for the perf plan's item 4 / the user's original "can't read a record"
   // complaint: fieldsLoading/fieldsError now reflect Phase A (system.columns) discovery only — the
   // dedicated Map-key/JSON-path scan (former Phase B/C) that used to also gate this render was
@@ -134,5 +157,17 @@ describe('LogDetailDrawer blocking states', () => {
     expect(screen.queryByText(/loading all fields/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/field discovery failed/i)).not.toBeInTheDocument();
     expect(screen.getByText(TRACE_ID)).toBeInTheDocument();
+  });
+  // Progressive load: the grid's own values show at once while the full row is fetched.
+  it('shows the grid values and a pending skeleton while the full row is still loading', () => {
+    render(<LogDetailDrawer {...baseProps} detailRow={undefined} fieldsLoading={false} fields={[]} />);
+    expect(screen.getByText(TRACE_ID)).toBeInTheDocument();
+    expect(screen.getByTestId('doc-fields-pending')).toBeInTheDocument();
+    expect(screen.queryByText(/loading all fields/i)).not.toBeInTheDocument();
+  });
+
+  it('drops the pending skeleton once the full row has arrived', () => {
+    render(<LogDetailDrawer {...baseProps} fieldsLoading={false} fields={[]} />);
+    expect(screen.queryByTestId('doc-fields-pending')).not.toBeInTheDocument();
   });
 });

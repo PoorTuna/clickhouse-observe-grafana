@@ -1,27 +1,28 @@
 /**
  * Config page: manage shared data views (admin-only).
  * Views are stored in jsonData.dataViews[] and visible to all users of this plugin.
- * Users can also create personal (per-browser) views from the Logs Explorer header.
+ * Users can also create personal (per-browser) views from the Discover header.
  */
 
 import React, { ChangeEvent, useState } from 'react';
 import { lastValueFrom } from 'rxjs';
 import { css } from '@emotion/css';
 import { AppPluginMeta, GrafanaTheme2, PluginConfigPageProps, PluginMeta } from '@grafana/data';
-import { getBackendSrv, getDataSourceSrv } from '@grafana/runtime';
-import { Alert, Button, Field, FieldSet, Input, Select, Switch, useStyles2 } from '@grafana/ui';
-import { applyOtelPreset } from '../../sql/schema';
-import { DEFAULT_QUERY_TIMEOUT_SECONDS } from '../../sql/settings';
+import { getBackendSrv } from '@grafana/runtime';
+import { Alert, Button, Field, FieldSet, Input, Switch, useStyles2 } from '@grafana/ui';
+import { EditLinksSection } from './EditLinksSection';
+import { ApmSettingsSection } from '../../apm/components/ApmSettingsSection';
+import { ApmSettings } from '../../apm/settings';
 import { errMsg } from '../../errMsg';
 import {
   AiProviderConfig,
   AppJsonData,
   DataView,
-  DEFAULT_SOURCE_CONFIG,
-  EMPTY_COLUMN_MAPPING,
 } from '../../types';
 import { migrateLegacyConfig } from '../../data/dataViews';
-import { ColumnMappingForm } from '../ColumnMappingForm';
+import { cleanDefaultTimeRange } from '../../utils/defaultTimeRange';
+import { AiConfigContext } from '../App/App';
+import { CreateDataViewModal, DataViewValues } from '../DataViewPicker/CreateDataViewModal';
 
 export interface AppConfigProps extends PluginConfigPageProps<AppPluginMeta<AppJsonData>> {}
 
@@ -31,50 +32,47 @@ const AppConfig = ({ plugin }: AppConfigProps) => {
 
   // On first load, migrate legacy sourceConfig → dataViews if needed.
   const [views, setViews] = useState<DataView[]>(() => migrateLegacyConfig(jsonData ?? {}));
-  const [editingId, setEditingId] = useState<string | null>(null);
+  // The view open in the dialog ('new' = being created).
+  const [editing, setEditing] = useState<DataView | 'new' | null>(null);
+  const [unsaved, setUnsaved] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [saveError, setSaveError] = useState('');
 
   const [ai, setAi] = useState<AiProviderConfig>(
     () => jsonData?.ai ?? { enabled: false, baseUrl: '', model: '', token: '' }
   );
+  // Default time range (Kibana's timepicker:timeDefaults): saved only when it parses, else unset.
+  const [timeFrom, setTimeFrom] = useState(() => jsonData?.defaultTimeRange?.from ?? 'now-1h');
+  const [timeTo, setTimeTo] = useState(() => jsonData?.defaultTimeRange?.to ?? 'now');
+  const [apm, setApm] = useState<ApmSettings>(() => jsonData?.apm ?? {});
+  const cleanedTime = cleanDefaultTimeRange({ from: timeFrom, to: timeTo });
+  const timeValid = cleanedTime.from === timeFrom.trim() && cleanedTime.to === timeTo.trim();
+
   function patchAi(patch: Partial<AiProviderConfig>) {
     setAi((prev) => ({ ...prev, ...patch }));
   }
 
-  // Datasource list is read synchronously from getDataSourceSrv() (no fetch), so it's
-  // lazy-initialized here instead of populated from an effect.
-  const [dsOptions] = useState<Array<{ label: string; value: string }>>(() => {
-    try {
-      const list = getDataSourceSrv().getList();
-      const ch = list.filter((ds) => (ds.type ?? '').toLowerCase().includes('clickhouse'));
-      return ch.map((ds) => ({ label: ds.name, value: ds.uid ?? ds.name }));
-    } catch {
-      return [];
+  function submitView(values: DataViewValues) {
+    setUnsaved(true);
+    if (editing && editing !== 'new') {
+      const { id } = editing;
+      setViews((prev) => prev.map((v) => (v.id === id ? { ...v, ...values } : v)));
+      return;
     }
-  });
-
-  function patchView(id: string, patch: Partial<DataView>) {
-    setViews((prev) => prev.map((v) => (v.id === id ? { ...v, ...patch } : v)));
-  }
-
-  function addView() {
-    const newView: DataView = {
-      ...DEFAULT_SOURCE_CONFIG,
-      id: `shared_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      name: 'New view',
-      origin: 'shared',
-      createdAt: new Date().toISOString(),
-    };
-    setViews((prev) => [...prev, newView]);
-    setEditingId(newView.id);
+    setViews((prev) => [
+      ...prev,
+      {
+        ...values,
+        id: `shared_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        origin: 'shared',
+        createdAt: new Date().toISOString(),
+      },
+    ]);
   }
 
   function deleteView(id: string) {
     setViews((prev) => prev.filter((v) => v.id !== id));
-    if (editingId === id) {
-      setEditingId(null);
-    }
+    setUnsaved(true);
   }
 
   const onSave = async () => {
@@ -84,7 +82,7 @@ const AppConfig = ({ plugin }: AppConfigProps) => {
       await updatePlugin(plugin.meta.id, {
         enabled,
         pinned,
-        jsonData: { ...jsonData, dataViews: views, ai },
+        jsonData: { ...jsonData, dataViews: views, ai, apm, defaultTimeRange: timeValid ? cleanedTime : undefined },
       });
       setSaveStatus('saved');
       setTimeout(() => setSaveStatus('idle'), 2000);
@@ -99,7 +97,7 @@ const AppConfig = ({ plugin }: AppConfigProps) => {
     <div className={styles.page}>
       <div className={styles.viewListHeader}>
         <h3 className={styles.sectionTitle}>Shared Data Views</h3>
-        <Button variant="secondary" size="sm" icon="plus" onClick={addView}>
+        <Button variant="secondary" size="sm" icon="plus" onClick={() => setEditing('new')}>
           Add view
         </Button>
       </div>
@@ -107,13 +105,13 @@ const AppConfig = ({ plugin }: AppConfigProps) => {
       {views.length === 0 && (
         <div className={styles.empty}>
           No data views configured. Click &ldquo;Add view&rdquo; to create one, or users can create
-          personal views from the Logs Explorer header.
+          personal views from the Discover header.
         </div>
       )}
 
       <div className={styles.viewList}>
         {views.map((v) => (
-          <div key={v.id} className={`${styles.viewCard} ${editingId === v.id ? styles.viewCardActive : ''}`}>
+          <div key={v.id} className={styles.viewCard}>
             <div className={styles.viewCardHeader}>
               <span className={styles.viewCardName}>{v.name || '(unnamed)'}</span>
               <span className={styles.viewCardSub}>{v.database}.{v.logsTable}</span>
@@ -121,9 +119,9 @@ const AppConfig = ({ plugin }: AppConfigProps) => {
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={() => setEditingId(editingId === v.id ? null : v.id)}
+                  onClick={() => setEditing(v)}
                 >
-                  {editingId === v.id ? 'Collapse' : 'Edit'}
+                  Edit
                 </Button>
                 <Button size="sm" variant="destructive" fill="text" onClick={() => deleteView(v.id)}>
                   Delete
@@ -131,122 +129,34 @@ const AppConfig = ({ plugin }: AppConfigProps) => {
               </div>
             </div>
 
-            {editingId === v.id && (
-              <div className={styles.viewEditor}>
-                <Field label="Name">
-                  <Input
-                    width={30}
-                    value={v.name}
-                    onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                      patchView(v.id, { name: e.target.value })
-                    }
-                    placeholder="My logs view"
-                  />
-                </Field>
-
-                <Field label="ClickHouse datasource">
-                  <Select
-                    width={30}
-                    value={v.datasourceUid}
-                    options={dsOptions}
-                    onChange={(opt) => patchView(v.id, { datasourceUid: opt.value ?? '' })}
-                    placeholder="Select datasource…"
-                  />
-                </Field>
-
-                <Field label="Database">
-                  <Input
-                    width={30}
-                    value={v.database}
-                    onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                      patchView(v.id, { database: e.target.value.trim() })
-                    }
-                    placeholder="default"
-                  />
-                </Field>
-
-                <Field label="Logs table">
-                  <Input
-                    width={30}
-                    value={v.logsTable}
-                    onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                      patchView(v.id, { logsTable: e.target.value.trim() })
-                    }
-                    placeholder="otel_logs"
-                  />
-                </Field>
-
-                <Field
-                  label="Sequential consistency"
-                  description="Makes each replica catch up before answering, so a load-balanced cluster can't return stale rows. Costs one Keeper round-trip per query. Turn off for single-node."
-                >
-                  <Switch
-                    value={v.sequentialConsistency ?? true}
-                    onChange={(e) => patchView(v.id, { sequentialConsistency: e.currentTarget.checked })}
-                  />
-                </Field>
-
-                <Field
-                  label="Query timeout (seconds)"
-                  description={`Every query for this view is capped at this many seconds (ClickHouse max_execution_time, throw-on-timeout). Defaults to ${DEFAULT_QUERY_TIMEOUT_SECONDS}s — deliberately below a typical reverse-proxy's own hard timeout (e.g. a 30s OpenShift Route) so ClickHouse's own failure wins the race instead of the proxy killing the connection and Grafana surfacing an opaque 502/504.`}
-                >
-                  <Input
-                    width={15}
-                    type="number"
-                    value={v.queryTimeoutSeconds ?? DEFAULT_QUERY_TIMEOUT_SECONDS}
-                    onChange={(e: ChangeEvent<HTMLInputElement>) => {
-                      const n = Number(e.target.value);
-                      patchView(v.id, { queryTimeoutSeconds: Number.isFinite(n) && n > 0 ? n : undefined });
-                    }}
-                  />
-                </Field>
-
-                <Field
-                  label="Additional query SETTINGS"
-                  description="Appended to every query for this view. Comma-separated. Overrides the defaults above (including the query timeout above), except timeout_overflow_mode / read_overflow_mode / result_overflow_mode / group_by_overflow_mode, which every query builder in this plugin deliberately pins to a loud-failure mode — a 'break'/'any' override there is ignored rather than silently truncating results."
-                >
-                  <Input
-                    width={50}
-                    value={v.extraQuerySettings ?? ''}
-                    onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                      patchView(v.id, { extraQuerySettings: e.target.value })
-                    }
-                    placeholder="max_replica_delay_for_distributed_queries = 30"
-                  />
-                </Field>
-
-                <Field
-                  label="Cluster name (for diagnostics)"
-                  description="Only used by the Inspect drawer's optional server-side enrichment tier (off by default — see the toggle in the drawer). When set, its system.query_log lookup reads via clusterAllReplicas(<name>, system.query_log) so it finds a query's stats regardless of which replica answered. Leave blank for a single node or a non-distributed setup."
-                >
-                  <Input
-                    width={30}
-                    value={v.clusterName ?? ''}
-                    onChange={(e: ChangeEvent<HTMLInputElement>) => patchView(v.id, { clusterName: e.target.value.trim() })}
-                    placeholder="my_cluster"
-                  />
-                </Field>
-
-                <ColumnMappingForm
-                  value={v.columns}
-                  onChange={(updated) => patchView(v.id, { columns: updated })}
-                  onApplyOtelPreset={() => {
-                    const preset = applyOtelPreset(v);
-                    patchView(v.id, {
-                      logsTable: preset.logsTable,
-                      isOtel: true,
-                      columns: preset.columns,
-                    });
-                  }}
-                  onClearMapping={() =>
-                    patchView(v.id, { isOtel: false, columns: { ...EMPTY_COLUMN_MAPPING } })
-                  }
-                />
-              </div>
-            )}
           </div>
         ))}
       </div>
+
+      <AiConfigContext.Provider value={ai}>
+        <CreateDataViewModal
+          isOpen={editing !== null}
+          editingView={editing && editing !== 'new' ? editing : undefined}
+          onSubmit={submitView}
+          submitLabel="Apply"
+          onDismiss={() => setEditing(null)}
+        />
+      </AiConfigContext.Provider>
+
+      <FieldSet label="Default time range">
+        <div className={styles.empty}>
+          The range Discover and Visualize open on when a link carries none. Use time expressions
+          (<code>now-1h</code>, <code>now</code>) or absolute dates (<code>2026-01-01T00:00:00Z</code>).
+        </div>
+        <Field label="From" invalid={!timeValid} error={!timeValid ? 'Not a valid range; the last hour is used' : undefined}>
+          <Input width={30} value={timeFrom} onChange={(e: ChangeEvent<HTMLInputElement>) => setTimeFrom(e.target.value)} />
+        </Field>
+        <Field label="To">
+          <Input width={30} value={timeTo} onChange={(e: ChangeEvent<HTMLInputElement>) => setTimeTo(e.target.value)} />
+        </Field>
+      </FieldSet>
+
+      <ApmSettingsSection views={views} value={apm} onChange={setApm} />
 
       <FieldSet label="AI Assistant">
         <div className={styles.empty} style={{ marginBottom: 12 }}>
@@ -285,6 +195,8 @@ const AppConfig = ({ plugin }: AppConfigProps) => {
         </Field>
       </FieldSet>
 
+      <EditLinksSection />
+
       {saveStatus === 'error' && (
         <Alert title="Save failed" severity="error">
           {saveError}
@@ -300,6 +212,11 @@ const AppConfig = ({ plugin }: AppConfigProps) => {
         <Button onClick={onSave} disabled={saveStatus === 'saving'} icon="save">
           {saveStatus === 'saving' ? 'Saving…' : 'Save configuration'}
         </Button>
+        {unsaved && saveStatus === 'idle' && (
+          <span className={styles.unsaved} role="status">
+            Data view changes are not saved yet
+          </span>
+        )}
       </div>
     </div>
   );
@@ -308,6 +225,11 @@ const AppConfig = ({ plugin }: AppConfigProps) => {
 export default AppConfig;
 
 const getStyles = (theme: GrafanaTheme2) => ({
+  unsaved: css`
+    margin-left: ${theme.spacing(1.5)};
+    color: ${theme.colors.warning.text};
+    font-size: ${theme.typography.bodySmall.fontSize};
+  `,
   page: css`
     max-width: 780px;
     padding: ${theme.spacing(2)};
@@ -343,9 +265,6 @@ const getStyles = (theme: GrafanaTheme2) => ({
     border-radius: ${theme.shape.radius.default};
     overflow: hidden;
   `,
-  viewCardActive: css`
-    border-color: ${theme.colors.primary.border};
-  `,
   viewCardHeader: css`
     display: flex;
     align-items: center;
@@ -367,10 +286,6 @@ const getStyles = (theme: GrafanaTheme2) => ({
     display: flex;
     gap: ${theme.spacing(0.5)};
     margin-left: auto;
-  `,
-  viewEditor: css`
-    padding: ${theme.spacing(2)};
-    background: ${theme.colors.background.primary};
   `,
   footer: css`
     margin-top: ${theme.spacing(3)};

@@ -14,10 +14,10 @@ export interface ColumnMapping {
   /**
    * Coarse partition/primary-key-member time column used purely for index-pruning predicates
    * (see sql/pruneColumn.ts + queryBuilder.ts's buildWhereConditions) — never used to select or
-   * filter data on its own. `''` = auto-detect (App.tsx fills in whatever useFieldDiscovery
-   * detects from system.columns at runtime, so already-persisted views benefit without
-   * re-saving); `'-'` = explicitly off (no coarse predicate emitted, even if one would auto-
-   * detect); any other value = use that column name literally.
+   * filter data on its own. Inferred: App.tsx fills in what useFieldDiscovery detects from
+   * system.columns. No form sets it any more; a value saved by an older version is only a starting
+   * point until detection answers (and the fallback where the table reports no keys, e.g. a view),
+   * and `'-'` still means off.
    */
   partitionTimestamp: string;
 }
@@ -29,7 +29,7 @@ export const OTEL_COLUMN_MAPPING: ColumnMapping = {
   traceId: 'TraceId',
   serviceName: 'ServiceName',
   spanAttributes: 'SpanAttributes',
-  partitionTimestamp: 'TimestampTime',
+  partitionTimestamp: '',
 };
 
 export const EMPTY_COLUMN_MAPPING: ColumnMapping = {
@@ -42,10 +42,32 @@ export const EMPTY_COLUMN_MAPPING: ColumnMapping = {
   partitionTimestamp: '',
 };
 
+/**
+ * How the time field (`columns.timestamp`) is read: `native` (or unset) = a Date / DateTime /
+ * DateTime64 column used as is; `epoch_*` = an integer epoch in that unit; `string` = text parsed
+ * as a date. Every query reads the field through `timeExpr` (src/sql/timeExpr.ts).
+ */
+export type TimestampFormat = 'native' | 'epoch_s' | 'epoch_ms' | 'epoch_us' | 'epoch_ns' | 'string';
+
+/** Row id columns a table offers (see sql/rowId.ts): every MergeTree table has `_part` +
+ *  `_part_offset`; `shard` adds `_shard_num` (Distributed); `block` adds the merge-stable
+ *  `_block_number` + `_block_offset` (table settings enable_block_number/offset_column). */
+export interface RowIdSupport {
+  shard: boolean;
+  block: boolean;
+}
+
 export interface SourceConfig {
+  /** Runtime only (App.tsx): widening of the `columns.partitionTimestamp` predicate, see sql/pruneColumn.ts. */
+  pruneWidenSeconds?: number;
+  /** Runtime only (App.tsx): the ClickHouse virtual columns that identify one row of this table,
+   *  so the detail drawer can fetch a row by id (see sql/rowId.ts). Unset = not a MergeTree table. */
+  rowId?: RowIdSupport;
   datasourceUid: string;
   database: string;
   logsTable: string;
+  /** How `columns.timestamp` is read (see TimestampFormat). Unset = native. */
+  timestampFormat?: TimestampFormat;
   // Legacy flag, no longer read by SQL generation — all paths use columns.* mapping.
   // Kept for backwards-compat with persisted jsonData; new views leave it false.
   isOtel: boolean;
@@ -59,6 +81,8 @@ export interface SourceConfig {
    * remain reorderable/removable in the grid like any manually-added column (isCore: false).
    */
   pinnedColumns?: SelectedColumn[];
+  /** Admin-defined fields always listed first in Discover's "Popular fields" (field ids, same format as the per-browser pins in state/fieldUsage.ts), in this order; users cannot unpin them. Undefined/empty = none. */
+  popularFields?: string[];
   /** Append `select_sequential_consistency = 1` to every query for this view — makes whichever
    *  replica answers catch up from Keeper first, so a round-robin load balancer (e.g. an
    *  OpenShift Route) in front of a multi-replica cluster can't serve a stale or missing read.
@@ -101,16 +125,50 @@ export type FilterOp =
   | 'one_of'       // is one of (IN)
   | 'not_one_of'   // is not one of (NOT IN)
   | 'exists'       // exists
-  | 'not_exists';  // does not exist
+  | 'not_exists'   // does not exist
+  | 'gte'          // greater or equal (value)
+  | 'lt'           // less than (value)
+  | 'between'      // is between (values: [low, high], inclusive)
+  | 'not_between'; // is not between (values: [low, high])
+
+/** One leaf condition inside a compound pill (same shape as the single-condition pill fields). */
+export interface FilterCondition {
+  field: string;
+  op: FilterOp;
+  value: string;
+  values?: string[];
+}
+
+/** Conditions combined with OR / AND; items may be leaves or nested groups (depth limited by
+ *  MAX_COND_DEPTH in sql/filters.ts). Validated by sanitizeFilterPills. */
+export interface FilterCondGroup {
+  join: 'or' | 'and';
+  items: Array<FilterCondition | FilterCondGroup>;
+}
 
 export interface FilterPill {
+  /** Disabled by a Discover data view switch: the id of the view it applies to (enabled again there). */
+  homeView?: string;
   id: string;
   field: string;
   op: FilterOp;
   value: string;        // single-value ops; '' for multi / exists ops
-  values?: string[];    // one_of / not_one_of
+  values?: string[];    // one_of / not_one_of; [low, high] for between / not_between
   label?: string;       // optional custom display label
   disabled?: boolean;   // temporarily excluded from the query, kept in state/URL
+  /** Pinned across app pages (SHARED-STATE-01): kept in per-tab session storage and re-applied on
+   *  every page that opens without it, like Kibana's global `_g` filters. */
+  pinned?: boolean;
+  /** Filter group (one level): pills sharing a `group` id and `groupOp: 'or'` are combined with OR
+   *  into one condition; 'and' (or no groupOp) is the plain top-level AND, shown as a group.
+   *  Sanitized by sanitizeFilterPills (id charset + operator enum). */
+  group?: string;
+  groupOp?: 'or' | 'and';
+  /** Compound pill: one pill built from several conditions combined with OR / AND, with `field` ''
+   *  and `op` '=' as placeholders. Absent on every single-condition pill (backward compatible). */
+  cond?: FilterCondGroup;
+  /** Negates a compound pill as a whole (`NOT (...)`); single-condition pills negate via `op`. */
+  negate?: boolean;
 }
 
 export type ColumnType = 'time' | 'level' | 'text' | 'number' | 'string' | 'exact' | 'map' | 'json' | 'tuple' | 'array' | 'unknown';
@@ -122,6 +180,9 @@ export interface SelectedColumn {
   displayName: string;
   type: ColumnType;
   isCore: boolean;      // core cols are always selected; user cols add extra SELECT clauses
+  /** Display width in px set by resizing the header (PARITY-GRID); absent = automatic. Display
+   *  only: never reaches SQL, clamped by sanitizeColumns when restored from a URL / saved search. */
+  width?: number;
 }
 
 export interface LogsQueryState {
@@ -135,7 +196,7 @@ export interface LogsQueryState {
 }
 
 /** Histogram time bucket granularity. 'auto' derives the best interval from the time range. */
-export type IntervalMode = 'auto' | 'second' | 'minute' | 'hour' | 'day' | 'week' | 'month' | 'year';
+export type IntervalMode = 'auto' | 'millisecond' | 'second' | 'minute' | 'hour' | 'day' | 'week' | 'month' | 'year';
 
 /**
  * Histogram breakdown selection.
@@ -198,6 +259,10 @@ export interface AppJsonData {
   sourceConfig?: SourceConfig;
   /** AI column-mapping assist settings, admin-configured. */
   ai?: AiProviderConfig;
+  /** Range Discover and Visualize open on when the URL has none (Kibana's timepicker:timeDefaults). */
+  defaultTimeRange?: { from: string; to: string };
+  /** APM pages: which data views back them (src/apm/settings.ts). */
+  apm?: import('./apm/settings').ApmSettings;
 }
 
 export interface SavedSearch {
@@ -211,4 +276,9 @@ export interface SavedSearch {
   createdAt: string;
   /** Scope this saved search to a specific data view; undefined = legacy (all views). */
   dataViewId?: string;
+  /** Free text shown in the list (Kibana's saved-object description). */
+  description?: string;
+  tags?: string[];
+  /** Dashboard uid when stored as a shared Grafana saved object; absent = browser-only. */
+  sharedUid?: string;
 }

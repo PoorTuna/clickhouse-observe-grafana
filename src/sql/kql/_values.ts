@@ -11,10 +11,16 @@
  */
 
 import { TimeRange } from '@grafana/data';
-import { buildFieldTopValuesQuery } from '../queryBuilder';
+import { buildFieldTopValuesQuery, buildNumericStatsQuery, isQuotedIdentifier, isSafeColumnExpr, SamplePlan } from '../queryBuilder';
+import { resolveSamplePlan } from '../samplePlan';
+import { buildPrefixValuesQuery, normalizeValuePrefix } from '../fullScan';
 import { runQueryRows } from '../../data/runQuery';
 import { coarseTimeBucket } from '../timeBucket';
 import { SourceConfig } from '../../types';
+
+
+/** Rows sampled for value lookups unless a caller asks for more (autocomplete stays light). */
+export const DEFAULT_SAMPLE_SIZE = 500;
 
 export interface FieldValue {
   value: string;
@@ -28,6 +34,10 @@ export interface FieldValue {
 export interface FieldValuesWithTotal {
   values: FieldValue[];
   total: number;
+  /** Distinct values in the sample (absent for results that did not report it). */
+  ndistinct?: number;
+  /** How the sample was drawn (absent = the newest rows). */
+  plan?: SamplePlan['kind'];
 }
 
 export interface LoadFieldValuesOpts {
@@ -39,6 +49,12 @@ export interface LoadFieldValuesOpts {
   /** Caller-supplied hash of current filter state, so the cache key stays scoped per-page. */
   cacheKey: string;
   limit?: number;
+  /** Rows sampled (most recent first). Default 500 for autocomplete; the stats popover uses 5,000.
+   *  Part of the cache key: the two surfaces deliberately sample different amounts (autocomplete
+   *  runs per keystroke, the popover is a one-off profile), so their entries are separate. */
+  sampleSize?: number;
+  /** Draw the sample across the whole time range (samplePlan.ts) instead of the newest rows. */
+  spread?: boolean;
 }
 
 // Module-level cache, keyed and shared the same way regardless of caller — FieldStatsPopover and
@@ -70,7 +86,7 @@ export function isValuesCacheEntryFresh(entry: CachedFieldValues): boolean {
 
 export function buildValuesCacheKey(uid: string, sqlExpr: string, timeRange: TimeRange, opts: LoadFieldValuesOpts): string {
   const bucket = coarseTimeBucket(timeRange);
-  return `${uid}:${sqlExpr}:${opts.table}:${bucket}:${opts.cacheKey}`;
+  return `${uid}:${sqlExpr}:${opts.table}:${bucket}:${opts.cacheKey}:${opts.sampleSize ?? DEFAULT_SAMPLE_SIZE}`;
 }
 
 /** Drops every cached value list for one datasource+table — used by FieldsContext's explicit
@@ -97,11 +113,14 @@ export async function fetchFieldValuesWithTotal(
   opts: LoadFieldValuesOpts
 ): Promise<FieldValuesWithTotal> {
   const limit = opts.limit ?? 20;
+  const sampleSize = opts.sampleSize ?? DEFAULT_SAMPLE_SIZE;
+  const plan = opts.spread ? await resolveSamplePlan(config, { ...opts, sampleSize }) : undefined;
   const sql = buildFieldTopValuesQuery(config, sqlExpr, {
     table: opts.table,
     conditions: opts.conditions,
     limit,
-    sampleSize: 500,
+    sampleSize,
+    plan,
   });
   const rows = await runQueryRows({ datasourceUid: config.datasourceUid, sql, timeRange: opts.timeRange, op: 'fieldValues' });
   const values: FieldValue[] = rows.map((r) => ({
@@ -110,7 +129,8 @@ export async function fetchFieldValuesWithTotal(
   }));
   // total is the same for every row — from buildFieldTopValuesQuery's CTE scalar subquery.
   const total = rows.length > 0 ? Number(rows[0]['total'] ?? 0) : 0;
-  return { values, total };
+  const ndistinct = rows.length > 0 && rows[0]['ndistinct'] !== undefined ? Number(rows[0]['ndistinct']) : undefined;
+  return { values, total, ndistinct, plan: plan?.kind };
 }
 
 /**
@@ -164,4 +184,119 @@ export async function loadFieldValues(
   opts: LoadFieldValuesOpts
 ): Promise<FieldValue[]> {
   return (await loadFieldValuesWithTotal(config, sqlExpr, opts)).values;
+}
+
+export interface NumericBucket {
+  from: number;
+  to: number;
+  count: number;
+}
+
+export interface NumericStats {
+  min: number;
+  max: number;
+  median: number;
+  /** Sampled rows with a numeric value. */
+  count: number;
+  /** 10 equal-width buckets from min to max ([] when there is no numeric value). */
+  buckets: NumericBucket[];
+}
+
+/** Numeric stats + distribution for the field stats popover (DISC-SIDEBAR-02). Throws on failure. */
+export async function fetchNumericStats(
+  config: SourceConfig,
+  sqlExpr: string,
+  opts: LoadFieldValuesOpts
+): Promise<NumericStats> {
+  const sampleSize = opts.sampleSize ?? DEFAULT_SAMPLE_SIZE;
+  const plan = opts.spread ? await resolveSamplePlan(config, { ...opts, sampleSize }) : undefined;
+  const sql = buildNumericStatsQuery(config, sqlExpr, {
+    table: opts.table,
+    conditions: opts.conditions,
+    sampleSize,
+    plan,
+  });
+  const rows = await runQueryRows({ datasourceUid: config.datasourceUid, sql, timeRange: opts.timeRange, op: 'fieldValues' });
+  const row = rows[0];
+  const count = row ? Number(row['n'] ?? 0) : 0;
+  if (!row || count === 0) {
+    return { min: 0, max: 0, median: 0, count: 0, buckets: [] };
+  }
+  const min = Number(row['lo']);
+  const max = Number(row['hi']);
+  const raw = row['buckets'];
+  // Array columns may arrive as an array or as JSON text depending on the datasource frame format.
+  const counts: number[] = (Array.isArray(raw) ? raw : typeof raw === 'string' ? JSON.parse(raw) : []).map(Number);
+  while (counts.length < 10) {
+    counts.push(0);
+  }
+  const width = (max - min) / 10;
+  const buckets =
+    max > min
+      ? counts.slice(0, 10).map((c, i) => ({ from: min + i * width, to: i === 9 ? max : min + (i + 1) * width, count: c }))
+      : counts.slice(0, 10).map((c, i) => ({ from: min, to: max, count: i === 0 ? c : 0 }));
+  return { min, max, median: Number(row['med']), count, buckets };
+}
+
+// ── Full-range prefix lookup (R5-SAMPLING) ──────────────────────────────────────────────────────
+// The sampled list above only sees the 500 newest rows, so a rare value is never suggested. Once
+// a value prefix is typed, loadPrefixValues runs a budgeted whole-range `ILIKE 'prefix%'` lookup
+// (sql/fullScan.ts) through the same cache + in-flight dedupe; mergeValueLists puts its results
+// first. Additive: nothing above changes behaviour.
+
+/** Cache key of a prefix lookup: the sampled key with the sample size replaced by the prefix
+ *  (lower-cased, since the lookup is case-insensitive), so clearValuesCacheForTable drops both. */
+export function buildPrefixCacheKey(uid: string, sqlExpr: string, opts: LoadFieldValuesOpts, prefix: string): string {
+  const bucket = coarseTimeBucket(opts.timeRange);
+  return `${uid}:${sqlExpr}:${opts.table}:${bucket}:${opts.cacheKey}:prefix=${prefix.toLowerCase()}`;
+}
+
+const prefixInFlight = new Map<string, Promise<FieldValue[]>>();
+
+/**
+ * Top values of `sqlExpr` starting with `prefix` over the whole time range (budgeted, cached).
+ * Never rejects; resolves [] when the prefix is too short / a wildcard, the expression is not a
+ * plain column reference, or the lookup fails or hits its time limit.
+ */
+export async function loadPrefixValues(
+  config: SourceConfig,
+  sqlExpr: string,
+  opts: LoadFieldValuesOpts,
+  rawPrefix: string
+): Promise<FieldValue[]> {
+  const prefix = normalizeValuePrefix(rawPrefix);
+  // Only discovered column shapes (bare / Map accessor / dotted path / quoted identifier) — the KQL
+  // bar can hand over an undiscovered field name verbatim, which must not reach a new SQL path.
+  if (!config.datasourceUid || prefix == null || !(isSafeColumnExpr(sqlExpr) || isQuotedIdentifier(sqlExpr))) {
+    return [];
+  }
+  const key = buildPrefixCacheKey(config.datasourceUid, sqlExpr, opts, prefix);
+  const cached = valuesCache.get(key);
+  if (cached && isValuesCacheEntryFresh(cached)) {
+    return cached.values;
+  }
+  const existing = prefixInFlight.get(key);
+  if (existing) {
+    return existing;
+  }
+  const sql = buildPrefixValuesQuery(config, sqlExpr, { table: opts.table, conditions: opts.conditions, prefix });
+  const promise = runQueryRows({ datasourceUid: config.datasourceUid, sql, timeRange: opts.timeRange, op: 'fieldValues' })
+    .then((rows) => {
+      const values = rows.map((r) => ({ value: String(r['value'] ?? ''), count: Number(r['count'] ?? 0) }));
+      valuesCache.set(key, { values, total: 0, fetchedAt: Date.now() });
+      return values;
+    })
+    .catch(() => [] as FieldValue[])
+    .finally(() => {
+      prefixInFlight.delete(key);
+    });
+  prefixInFlight.set(key, promise);
+  return promise;
+}
+
+/** Full-range prefix matches first (by count, as returned), then sampled values not already
+ *  listed; deduped by exact value. A value in both keeps the full-range count. */
+export function mergeValueLists(full: FieldValue[], sampled: FieldValue[]): FieldValue[] {
+  const seen = new Set(full.map((v) => v.value));
+  return [...full, ...sampled.filter((v) => !seen.has(v.value))];
 }

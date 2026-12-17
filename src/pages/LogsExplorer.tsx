@@ -1,34 +1,43 @@
 import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { css, cx } from '@emotion/css';
-import { dateTime, GrafanaTheme2, PageLayoutType, rangeUtil, TimeRange } from '@grafana/data';
-import { PluginPage } from '@grafana/runtime';
-import { Button, Icon, Spinner, Switch, useStyles2, TimeRangePicker, RefreshPicker, useSplitter } from '@grafana/ui';
+import { AppEvents, dateTime, GrafanaTheme2, PageLayoutType, rangeUtil, TimeRange } from '@grafana/data';
+import { getAppEvents, locationService, PluginPage } from '@grafana/runtime';
+import { buildContextUrl, buildSingleDocUrl, resolveContextAnchor } from '../data/surrounding';
+import { Alert, Button, Icon, LinkButton, RadioButtonGroup, useStyles2, RefreshPicker, useSplitter } from '@grafana/ui';
+import { GridDisplay, GridDisplayOptions, loadGridDisplay, saveGridDisplay } from '../components/GridDisplayOptions';
 import { useSearchParams } from 'react-router-dom';
-import { SearchBar } from '../components/SearchBar';
+import { QueryProgress } from '../components/QueryProgress/QueryProgress';
+import { QueryBar, QueryTimeControls } from '../components/QueryBar';
+import { NoResults } from '../components/NoResults';
+import { fetchTimeBounds } from '../sql/timeBounds';
 import { FilterPills } from '../components/FilterPills';
 import { LogsTable } from '../components/LogsTable';
 import { LogDetailDrawer } from '../components/LogDetailDrawer';
 import { useTraceExploreLink } from '../components/useTraceExploreLink';
 import { CompareLogsModal } from '../components/CompareLogsModal';
 import { resolveInterval, ResolvedInterval, fillEmptyBuckets } from '../components/VolumeHistogram';
-import { LogsHistogramPanel } from '../components/LogsHistogramPanel';
+import { DEFAULT_QUERY_TIMEOUT_SECONDS } from '../sql/settings';
+import { LogsHistogramPanel, VolumeStatus } from '../components/LogsHistogramPanel';
 import { FieldSidebar, fieldToColumn } from '../components/FieldSidebar/FieldSidebar';
-import { FieldsContext, useFieldDiscovery } from '../components/FieldsContext';
+import { discoveryKey, FieldsContext, useFieldDiscovery } from '../components/FieldsContext';
+import { fieldsAreStale, isRefreshingRows, rowsAreStale, showBlockingPlaceholder, viewDataKey } from './_viewData';
 import { PaginationBar } from '../components/PaginationBar';
-import { DataViewPicker } from '../components/DataViewPicker/DataViewPicker';
+import { FieldStatsTab } from '../components/FieldStatsTab/FieldStatsTab';
 import { AddToDashboardModal } from '../components/AddToDashboard/AddToDashboardModal';
 import { SqlInspectorBar } from '../components/SqlInspectorBar';
 import { DiagnosticsDrawer } from '../components/Diagnostics/DiagnosticsDrawer';
-import { canCreateDashboards } from '../utils/permissions';
+import { noSaveReason, useSaveAccess } from '../data/saveAccess';
 import { runQueryRows } from '../data/runQuery';
+import { useAbortOnUnmount } from '../data/abortOnUnmount';
+import { fetchNewestFirst, isNewestFirstSort, narrowTimeRange } from '../data/windowedSearch';
 import { startAction } from '../diag/tracer';
 import { SpanHandle } from '../diag/types';
-import { buildLogsQuery, buildLogDetailQuery, buildVolumeQuery, buildWhereConditions, resolveVolumeBreakdown, logRowKey, CORE_ALIAS } from '../sql/queryBuilder';
+import { buildColumnsByRowIdQuery, buildCountQuery, buildLogsQuery, buildLogDetailQueries, buildVolumeQuery, resolveVolumeBreakdown, logRowKey } from '../sql/queryBuilder';
+import { mergeColumnRows, missingColumns } from '../data/columnMerge';
 import { buildFieldIndex } from '../sql/fields';
-import { loadFieldValues } from '../sql/kql/_values';
-import { loadColumnKeys } from '../sql/keys';
-import { addFilterPill, makeFilter } from '../sql/filters';
-import { AddFilterPopover } from '../components/AddFilter/AddFilterPopover';
+import { isConvertedTimestamp } from '../sql/timeExpr';
+import { sanitizeFilterPills } from '../sql/filters';
+import { LoadedQuery } from '../components/QueryMenu/QueryMenu';
 import { SourceConfigContext, DataViewContext } from '../components/App/App';
 import { viewCapabilities } from '../sql/capabilities';
 import {
@@ -40,69 +49,76 @@ import {
   LogsQueryState,
   SavedSearch,
   SelectedColumn,
-  ColumnType,
-  SourceConfig,
   VolumeDataPoint,
 } from '../types';
-import { decodeLogsState, encodeLogsState } from '../data/urlState';
+import type { FieldModel } from '../sql/fieldModel';
+import { BreakdownUrl, decodeLogsState, encodeLogsState, resolveBreakdownField } from '../data/urlState';
+import { withInboundIdPills } from '../data/inboundIds';
+import { useApmSettings } from '../apm/settings';
+import { LogApmLinks } from '../apm/components/LogApmLinks';
+import { loadPinnedFilters, filtersForDiscoverSwitch, mergePinnedFilters, normalizePinnedFlags, tableKey } from '../state/sharedSearch';
+import { rememberSearchContext } from '../state/lastSearch';
+import { TAB_PARAM } from '../state/discoverTabs';
+import { findSavedSearch, savedSearchTimeRange } from '../data/savedSearches';
+import { useAutocompleteSources } from '../autocomplete/service';
+import { compileColumnHighlighter, extractHighlightTerms } from '../sql/kql/highlight';
 import { errMsg } from '../errMsg';
-import { shiftTimeRange, zoomOutTimeRange } from '../utils/timeRangeNav';
 import { useAvailableHeight } from '../utils/useAvailableHeight';
-import { logsQueryReducer } from './_logsQueryReducer';
+import { lensContextFor, lensFieldOf, lensForField, lensForHistogram, visualizeUrl } from '../lens/handoff';
+import { defaultGridColumns, DOCUMENT_COLUMN, isDefaultGridLayout, isDocumentColumn, sanitizeColumns, stripColumnWidths } from '../data/columns';
+import { fullRowFromGrid, isFullRow, markFullRows } from '../data/documentRow';
+// Re-exported for existing importers (tests).
+type ResultsTab = 'documents' | 'fieldStats';
+const RESULTS_TABS: Array<{ label: string; value: ResultsTab }> = [
+  { label: 'Documents', value: 'documents' },
+  { label: 'Field statistics', value: 'fieldStats' },
+];
 
+export { defaultColumns } from '../data/columns';
+import { logsQueryReducer } from './_logsQueryReducer';
+import { discoveryReconcileTargets } from './_discoveryReconcile';
+import { DefaultTimeRangeContext, resolveDefaultTimeRange } from '../utils/defaultTimeRange';
+import { docNavTargets, knownTotal, LOAD_ALL_MAX, LOAD_MORE_CHUNK, pageOfIndex } from './_docNav';
+
+const NO_ROWS: LogRow[] = [];
 const INITIAL_FETCH = 200;
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100, 250, 500];
 const DEFAULT_PAGE_SIZE = 50;
 const SIDEBAR_SPLIT_KEY = 'clickhouse-observe.logsExplorer.sidebarSplit';
-const DEFAULT_SIDEBAR_SPLIT = 0.18;
-const DETAIL_SPLIT_KEY = 'clickhouse-observe.logsExplorer.detailSplit';
-const DEFAULT_DETAIL_SPLIT = 0.55;
+const DEFAULT_SIDEBAR_SPLIT = 0.24;
+
+/** Narrowest the field sidebar / document panel can get (drag or a wide grid). */
+const SIDEBAR_MIN_WIDTH = 240;
+const DETAIL_MIN_WIDTH = 401; // 400 and the border
+/** Page width up to which the document panel goes over the grid instead of pushing it. */
+const DETAIL_PUSH_MIN_PAGE = 1100;
 
 function readSidebarSplit(): number {
   const raw = Number(window.localStorage.getItem(SIDEBAR_SPLIT_KEY));
   return raw > 0.05 && raw < 0.6 ? raw : DEFAULT_SIDEBAR_SPLIT;
 }
 
-function readDetailSplit(): number {
-  const raw = Number(window.localStorage.getItem(DETAIL_SPLIT_KEY));
-  return raw > 0.2 && raw < 0.8 ? raw : DEFAULT_DETAIL_SPLIT;
+
+
+
+/** Numbers the document searches (tracer group ids), across tabs. */
+let listGroup = 0;
+
+export interface LogsExplorerProps {
+  /** Session tab (DISC-NAV-01): kept as `_tab` in every URL this page writes. */
+  tabId?: string;
+  /** Session tab strip, rendered above the toolbar. */
+  tabStrip?: React.ReactNode;
+  /** Names the session tab (a saved search was opened or saved: Kibana shows its title). */
+  onTitle?: (title: string) => void;
 }
 
-function defaultTimeRange(): TimeRange {
-  return {
-    from: dateTime(Date.now() - 3600 * 1000),
-    to: dateTime(Date.now()),
-    raw: { from: 'now-1h', to: 'now' },
-  };
-}
-
-export function defaultColumns(config: SourceConfig): SelectedColumn[] {
-  const c = config.columns;
-  // Only include columns for which a mapping exists. Empty mapping = column not present in this view.
-  // `id` stays a stable plain name (used for React keys/reorder, unrelated to SQL); `key` must
-  // match the __-prefixed alias buildLogsQuery actually emits (see CORE_ALIAS).
-  const cols: Array<{ id: string; key: string; sqlExpr: string; displayName: string; type: ColumnType }> = [
-    { id: 'timestamp', key: CORE_ALIAS.timestamp, sqlExpr: c.timestamp, displayName: 'Time', type: 'time' },
-    { id: 'severity', key: CORE_ALIAS.severity, sqlExpr: c.severity, displayName: 'Level', type: 'level' },
-    { id: 'serviceName', key: CORE_ALIAS.serviceName, sqlExpr: c.serviceName, displayName: 'Service', type: 'exact' },
-    { id: 'body', key: CORE_ALIAS.body, sqlExpr: c.body, displayName: 'Message', type: 'text' },
-  ];
-  const core = cols
-    .filter((col) => Boolean(col.sqlExpr))
-    .map((col) => ({ ...col, isCore: true }));
-  // "Pinned columns" — a per-view saved set of extra (non-core) columns appended after the fixed
-  // core set (see SourceConfig.pinnedColumns). Core is never replaced or reordered by this; a
-  // pinned entry that happens to duplicate a mapped core column's sqlExpr (e.g. someone pinned
-  // ServiceName by hand) is dropped so it doesn't render twice.
-  const coreExprs = new Set(core.map((col) => col.sqlExpr));
-  const pinned = (config.pinnedColumns ?? []).filter((col) => !coreExprs.has(col.sqlExpr));
-  return [...core, ...pinned];
-}
-
-export function LogsExplorer() {
+export function LogsExplorer({ tabId, tabStrip, onTitle }: LogsExplorerProps = {}) {
   const styles = useStyles2(getStyles);
   const config = useContext(SourceConfigContext);
-  const { activeView, setActiveViewId } = useContext(DataViewContext);
+  const defaultTime = useContext(DefaultTimeRangeContext);
+  const apmSettings = useApmSettings();
+  const { activeView, setActiveViewId, views } = useContext(DataViewContext);
   const caps = viewCapabilities(config);
 
   const [searchParams, setSearchParams] = useSearchParams();
@@ -114,29 +130,54 @@ export function LogsExplorer() {
   // to resync from.
   const [initialUrlState] = useState(() => decodeLogsState(searchParams));
 
+  // The saved search this view is (`ss` in the URL). Cleared as soon as the query, filters, columns
+  // or sort stop matching what it was when opened; the baseline is taken from the first state seen
+  // after it was set (undefined = take it next).
+  const [savedSearchId, setSavedSearchId] = useState(initialUrlState.savedSearchId);
+  const savedBaselineRef = useRef<string | undefined>(undefined);
+  const openSavedSearch = (s: SavedSearch) => {
+    savedBaselineRef.current = undefined;
+    setSavedSearchId(s.id);
+    onTitle?.(s.name);
+  };
+
   const [queryState, dispatch] = useReducer(
     logsQueryReducer,
     DEFAULT_LOGS_QUERY_STATE,
     (init) => {
-      const baseFilters = initialUrlState.filters ?? init.filters;
+      // Pinned filters (SHARED-STATE-01) follow the user into a page opened *without* filters in
+      // its URL; a link that carries filters is reproduced exactly as the sender saw it.
+      const urlFilters = initialUrlState.filters ?? init.filters;
+      const stored = loadPinnedFilters();
+      // The table of the view the page opens on — the URL's own view when it names one, which
+      // App.tsx may not have activated yet at this point.
+      const initialView = views.find((v) => v.id === initialUrlState.viewId) ?? config;
+      const initialTable = tableKey(initialView.database, initialView.logsTable);
+      const baseFilters = initialUrlState.filters
+        ? normalizePinnedFlags(urlFilters, stored)
+        : mergePinnedFilters(urlFilters, stored, initialTable);
       // Inbound trace->logs link (?traceId=…, see data/traceToLogsLink.ts): seed a filter pill for
       // it, appended after the URL's own `filters` so both survive. Only when this view actually
       // has a trace column mapped — config is available here because App.tsx already resolved the
       // right Data View (possibly via the trace picker modal) before LogsExplorer ever mounted.
-      const filters =
-        initialUrlState.traceId && config.columns.traceId
-          ? addFilterPill(baseFilters, makeFilter(config.columns.traceId, initialUrlState.traceId, '='))
-          : baseFilters;
+      // `?spanId=` (APM -> Discover) adds a span id pill the same way; data/inboundIds.ts says which
+      // column it filters.
+      const filters = withInboundIdPills(baseFilters, initialView, initialUrlState, apmSettings);
       return {
         ...init,
         ...(initialUrlState.search !== undefined ? { search: initialUrlState.search } : {}),
-        ...(initialUrlState.filters || filters !== baseFilters ? { filters } : {}),
-        ...(initialUrlState.columns ? { columns: initialUrlState.columns } : {}),
+        ...(initialUrlState.filters || filters !== urlFilters ? { filters } : {}),
+        // URL columns are untrusted (their sqlExpr / key would reach SQL): rebuild them.
+        ...(initialUrlState.columns ? { columns: sanitizeColumns(initialUrlState.columns, initialView) } : {}),
         ...(initialUrlState.sort ? { sort: initialUrlState.sort } : {}),
       };
     }
   );
-  const [timeRange, setTimeRange] = useState<TimeRange>(() => initialUrlState.timeRange ?? defaultTimeRange());
+  const [timeRange, setTimeRange] = useState<TimeRange>(() => initialUrlState.timeRange ?? resolveDefaultTimeRange(defaultTime));
+  // R12-BRUSH history: set by a histogram brush so the next URL write pushes instead of replacing;
+  // lastWrittenUrlRef tells our own URL writes apart from Back/Forward (applied below).
+  const pushHistoryRef = useRef(false);
+  const lastWrittenUrlRef = useRef<string | null>(null);
   const getTraceHref = useTraceExploreLink(config.datasourceUid, timeRange);
 
   // Discovered once here (not just via <FieldsProvider> in descendants) so executeQuery below can
@@ -150,7 +191,15 @@ export function LogsExplorer() {
   // sqlExpr), never a bare name needing lookup. Keeping this stable across hydration also avoids
   // recreating hydratePage/hydrateRow/ensureRows (all keyed off it) every time a page finishes
   // hydrating.
-  const fieldIndex = useMemo(() => buildFieldIndex(fieldsState.fields), [fieldsState.fields]);
+  // The previous data view's fields are not shown under the new one: the sidebar says loading.
+  const shownFields = useMemo(
+    () => (fieldsAreStale(fieldsState.fieldsFor, config) ? { ...fieldsState, fields: [], loading: true, complete: false } : fieldsState),
+    [fieldsState, config]
+  );
+  const fieldIndex = useMemo(
+    () => buildFieldIndex(fieldsState.fields, fieldsState.textIndexes),
+    [fieldsState.fields, fieldsState.textIndexes]
+  );
   // Mount-query queries (fetchLogs/fetchVolume) read the field index through this ref instead of
   // closing over `fieldIndex` directly — see the comment on their useCallback deps below for why:
   // depending on `fieldIndex` there made both queries re-fire the moment async field discovery
@@ -168,7 +217,11 @@ export function LogsExplorer() {
   const containerRef = useRef<HTMLDivElement>(null);
   const availableHeight = useAvailableHeight(containerRef);
 
-  const [rows, setRows] = useState<LogRow[]>([]);
+  const [rawRows, setRows] = useState<LogRow[]>([]);
+  // The data view `rawRows` were read for: another view's rows are never shown (wrong columns).
+  const [rowsKey, setRowsKey] = useState(() => viewDataKey(config));
+  const rowsStale = rowsAreStale(rowsKey, config);
+  const rows = useMemo(() => (rowsStale ? NO_ROWS : rawRows), [rowsStale, rawRows]);
   const [volumeData, setVolumeData] = useState<VolumeDataPoint[]>([]);
   const [loading, setLoading] = useState(false);
   // Separate from `loading` (which tracks the logs/grid query only) so a column add/remove —
@@ -176,7 +229,19 @@ export function LogsExplorer() {
   // the histogram appear to reload, and so the histogram can show its own stale-data overlay
   // instead of silently keeping old bars during an actual volume refetch.
   const [volLoading, setVolLoading] = useState(false);
+  // How the last histogram run ended: an empty answer hides the chart, a failure does not.
+  const [volStatus, setVolStatus] = useState<VolumeStatus>('pending');
+  // Matching documents of a data view without a time field (no histogram to count from).
+  const [noTimeCount, setNoTimeCount] = useState<{ sql: string; count: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The histogram's own failure, cleared by its next run (a list re-run alone must not decide it).
+  const [volError, setVolError] = useState<string | null>(null);
+  // The list query itself failed: the grid shows the error instead of the previous (now stale)
+  // rows. A histogram-only failure leaves the valid rows alone.
+  const [logsError, setLogsError] = useState<string | null>(null);
+  // The typed KQL was refused by the parser on commit (nothing ran): the rows on screen belong to
+  // the previous query, so the grid shows the syntax error instead until a valid query is run.
+  const [invalidQuery, setInvalidQuery] = useState<string | null>(null);
   const [selectedRow, setSelectedRow] = useState<LogRow | null>(null);
   // Mirrors selectedRow for fetchLogs's hydratedRows-pruning below — read from a callback whose
   // deps deliberately don't include selectedRow (see fetchLogs), same pattern as hydratedRowsRef.
@@ -220,20 +285,63 @@ export function LogsExplorer() {
 
   // Histogram controls.
   // Breakdown: `breakdownChoice` is null until the user explicitly picks something — the
-  // *effective* value (`breakdown`, derived below) falls back to severity/none based on the
-  // view's current capabilities. Deriving it instead of computing a default once at mount and
-  // trying to "catch up" via an effect sidesteps a real race: on a full page load `config` starts
-  // out empty and hydrates async (see SourceConfigContext), so caps.hasSeverity often isn't true
-  // yet on the render that would have set the initial value. A derived value can't go stale like
-  // that — whatever caps.hasSeverity is *right now* is what an unset choice resolves to.
-  const [intervalMode, setIntervalMode] = useState<IntervalMode>('auto');
-  const [breakdownChoice, setBreakdown] = useState<BreakdownSel | null>(null);
+  // *effective* value (`breakdown`, derived below) is the URL's field breakdown once it resolves,
+  // else "No breakdown" (Kibana's default; it used to default to severity). Derived rather than
+  // set once at mount, so a URL field breakdown applies as soon as field discovery has it.
+  const [intervalMode, setIntervalMode] = useState<IntervalMode>(() => initialUrlState.interval ?? 'auto');
+  // Paused by default, as in Kibana (it used to default to 30s, re-querying an absolute past
+  // window every 30 seconds). A chosen interval is kept in the URL (`refresh`).
+  const [refreshInterval, setRefreshInterval] = useState<string>(
+    () => initialUrlState.refresh ?? RefreshPicker.offOption.value ?? ''
+  );
+  const [breakdownChoice, setBreakdown] = useState<BreakdownSel | null>(() =>
+    initialUrlState.breakdown && initialUrlState.breakdown.kind !== 'field' ? { kind: initialUrlState.breakdown.kind } : null
+  );
+  // A field breakdown from the URL is stored by FieldModel id and can only be resolved once field
+  // discovery finishes; until then it is kept here so the URL write below doesn't drop it.
+  const [pendingBreakdownFieldId, setPendingBreakdownFieldId] = useState<string | undefined>(() =>
+    initialUrlState.breakdown?.kind === 'field' ? initialUrlState.breakdown.fieldId : undefined
+  );
+  // Derived, not an effect: the URL field resolves as soon as discovery has it. A field that no
+  // longer exists resolves to nothing, so the view's default breakdown applies.
+  // Only resolve against the URL's own view: until a `?ds=` switch lands, fieldsState holds the
+  // default view's fields, whose same-named field may map to a different table/expression.
+  const urlViewActive = !initialUrlState.viewId || activeView?.id === initialUrlState.viewId;
+  // Lenient for hand-written links: `bd=field:ServiceName` (no `col:` prefix) resolves to the
+  // column field `col:ServiceName` and the URL is rewritten with the canonical id.
+  const pendingBreakdownField = useMemo(
+    () =>
+      pendingBreakdownFieldId && urlViewActive ? resolveBreakdownField(pendingBreakdownFieldId, fieldsState.fields) : undefined,
+    [pendingBreakdownFieldId, urlViewActive, fieldsState.fields]
+  );
+  // A URL breakdown field that discovery (finished, for this view's table) doesn't know is
+  // dropped, so the URL stops claiming a breakdown the chart doesn't show.
+  const discoverySettled =
+    urlViewActive && !fieldsState.loading && fieldsState.complete !== false && fieldsState.fields.length > 0 && fieldsState.fieldsFor === discoveryKey(config);
+  // Round 2 #17: a breakdown the link asked for but that can't be applied is said, not dropped
+  // silently: an unknown field once discovery settles, or a `bd` value that doesn't parse.
+  const [breakdownNotice, setBreakdownNotice] = useState<string | undefined>(() => {
+    const raw = searchParams.get('bd');
+    return raw && !initialUrlState.breakdown
+      ? `The link's breakdown "${raw.slice(0, 80)}" wasn't understood, so the chart has no breakdown.`
+      : undefined;
+  });
+  if (pendingBreakdownFieldId && discoverySettled && !pendingBreakdownField) {
+    setPendingBreakdownFieldId(undefined);
+    setBreakdownNotice(
+      `The link's breakdown field "${pendingBreakdownFieldId.replace(/^col:/, '').slice(0, 80)}" isn't in this data view, so the chart has no breakdown.`
+    );
+  }
   // Memoized: when breakdownChoice is null this falls back to a freshly-built object literal —
   // without useMemo that's a new reference every render, which churns executeQuery's identity
   // (it depends on breakdown) and retriggers the effect that calls it, in an infinite fetch loop.
   const breakdown: BreakdownSel = useMemo(
-    () => breakdownChoice ?? (caps.hasSeverity ? { kind: 'severity' } : { kind: 'none' }),
-    [breakdownChoice, caps.hasSeverity]
+    () =>
+      breakdownChoice ??
+      (pendingBreakdownField
+        ? { kind: 'field', field: pendingBreakdownField }
+        : { kind: 'none' }),
+    [breakdownChoice, pendingBreakdownField]
   );
 
   // Reset query state when the active data view changes so stale field refs don't carry over.
@@ -250,7 +358,16 @@ export function LogsExplorer() {
   // reset effect right below (which fires when activeView.id changes) sees a no-op transition
   // instead of treating this URL-driven switch as a user action and wiping the query state that
   // was just hydrated from that same URL (see initialUrlState above).
+  // The reset effect runs in the same commit as this one, while activeView is still App's
+  // default: `pendingUrlViewRef` makes it wait until the URL's view is actually active, otherwise
+  // it sees default → URL view as a user switch and wipes the query/filters the link carried.
   const appliedUrlViewRef = useRef(false);
+  // A link naming a data view this browser doesn't have (personal data views live in the browser's
+  // own storage, not on the server): tell the user instead of silently opening another view.
+  const [missingLinkView, setMissingLinkView] = useState<string | undefined>(() =>
+    initialUrlState.viewId && !views.some((v) => v.id === initialUrlState.viewId) ? initialUrlState.viewId : undefined
+  );
+  const pendingUrlViewRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (appliedUrlViewRef.current) {
       return;
@@ -258,41 +375,75 @@ export function LogsExplorer() {
     appliedUrlViewRef.current = true;
     if (initialUrlState.viewId && initialUrlState.viewId !== activeView?.id) {
       prevViewId.current = initialUrlState.viewId;
+      if (views.some((v) => v.id === initialUrlState.viewId)) {
+        pendingUrlViewRef.current = initialUrlState.viewId;
+        // Only a view that exists: a missing one must not replace the viewer's remembered view.
       setActiveViewId(initialUrlState.viewId);
+    }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     const viewId = activeView?.id;
+    if (pendingUrlViewRef.current !== undefined) {
+      if (viewId !== pendingUrlViewRef.current) {
+        return;
+      }
+      pendingUrlViewRef.current = undefined;
+    }
     if (prevViewId.current !== undefined && prevViewId.current !== viewId) {
-      dispatch({ type: 'LOAD_SAVED', state: DEFAULT_LOGS_QUERY_STATE });
+      // Filters stay (struck through, not applied) until the user removes them; pinned ones follow
+      // the table they were pinned on.
+      const next = views.find((v) => v.id === viewId);
+      const table = next ? tableKey(next.database, next.logsTable) : '';
+      dispatch({
+        type: 'LOAD_SAVED',
+        state: { ...DEFAULT_LOGS_QUERY_STATE, filters: filtersForDiscoverSwitch(queryState.filters, loadPinnedFilters(), prevViewId.current, viewId ?? '', table) },
+      });
       setBreakdown(null);
+      setPendingBreakdownFieldId(undefined);
+      setBreakdownNotice(undefined);
+      // Errors and results of the previous view say nothing about this one.
+      setError(null);
+      setVolError(null);
+      setLogsError(null);
+      setInvalidQuery(null);
+      setRows([]);
+      setVolumeData([]);
+      setVolStatus('pending');
+      if (prevViewId.current !== missingLinkView) {
+        setMissingLinkView(undefined);
+      }
+      setSelectedRow(null);
       didReconcileForDiscoveryRef.current = false;
     }
     prevViewId.current = viewId;
-     
-  }, [activeView?.id]);
+    // Runs on a view change only; `filters` is read as it is at the switch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeView?.id, views]);
+
+  useEffect(() => {
+    if (!savedSearchId) {
+      savedBaselineRef.current = undefined;
+      return;
+    }
+    const snap = JSON.stringify([
+      queryState.search,
+      queryState.filters.map((f) => ({ ...f, id: undefined })),
+      queryState.columns.map((c) => c.id),
+      queryState.sort ?? null,
+    ]);
+    if (savedBaselineRef.current === undefined) {
+      savedBaselineRef.current = snap;
+    } else if (savedBaselineRef.current !== snap) {
+      savedBaselineRef.current = undefined;
+      setSavedSearchId(undefined);
+    }
+  }, [queryState.search, queryState.filters, queryState.columns, queryState.sort, savedSearchId]);
 
   // Sidebar collapse + resizable width, persisted across sessions
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  // Auto-minimize the fields sidebar while the log detail drawer is open — it's competing for the
-  // same horizontal space the drawer needs. Restores on close, but only if the user hadn't already
-  // collapsed it manually before opening (so a manual collapse isn't clobbered by the drawer closing).
-  const wasOpenRef = useRef(false);
-  const collapsedBeforeOpenRef = useRef(false);
-  useEffect(() => {
-    const isOpen = selectedRow !== null;
-    if (isOpen && !wasOpenRef.current) {
-      setSidebarCollapsed((prev) => {
-        collapsedBeforeOpenRef.current = prev;
-        return true;
-      });
-    } else if (!isOpen && wasOpenRef.current && !collapsedBeforeOpenRef.current) {
-      setSidebarCollapsed(false);
-    }
-    wasOpenRef.current = isOpen;
-  }, [selectedRow]);
   const { containerProps: bodySplitterProps, primaryProps: sidebarPaneProps, secondaryProps: resultsPaneProps, splitterProps } =
     useSplitter({
       direction: 'row',
@@ -300,21 +451,16 @@ export function LogsExplorer() {
       dragPosition: 'middle',
       onSizeChanged: (flexSize) => window.localStorage.setItem(SIDEBAR_SPLIT_KEY, String(flexSize)),
     });
-  // Table | inline log detail split (replaces the old overlay Drawer) — same persistence pattern.
-  const {
-    containerProps: detailSplitterProps,
-    primaryProps: tablePaneProps,
-    secondaryProps: detailPaneProps,
-    splitterProps: detailHandleProps,
-  } = useSplitter({
-    direction: 'row',
-    initialSize: readDetailSplit(),
-    dragPosition: 'middle',
-    onSizeChanged: (flexSize) => window.localStorage.setItem(DETAIL_SPLIT_KEY, String(flexSize)),
-  });
   const [showSqlInspect, setShowSqlInspect] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
-  const [wrapLines, setWrapLines] = useState(false);
+  // Grid display options (DISC-TABLE-01), remembered per viewer.
+  const [gridDisplay, setGridDisplayState] = useState<GridDisplay>(loadGridDisplay);
+  // DISC-FIELDSTATS-01: results tabs (Documents | Field statistics).
+  const [resultsTab, setResultsTab] = useState<ResultsTab>(initialUrlState.resultsTab ?? 'documents');
+  const setGridDisplay = useCallback((d: GridDisplay) => {
+    setGridDisplayState(d);
+    saveGridDisplay(d);
+  }, []);
   const [histogramCollapsed, setHistogramCollapsed] = useState(false);
   // Multi-select for the "Compare" action — indices into `pageRows`. Cleared whenever the page
   // of rows changes (new query, sort, or pagination) since indices from a prior page are
@@ -336,7 +482,8 @@ export function LogsExplorer() {
   // Only `runRawSql` (Run button / Ctrl+Enter) commits it to queryState.rawSql.
   const [rawSqlDraft, setRawSqlDraft] = useState('');
   const [addToDashboardOpen, setAddToDashboardOpen] = useState(false);
-  const canAddToDashboard = useMemo(() => canCreateDashboards(), []);
+  // Disabled (with the reason on hover) only once Grafana says the user can save nowhere.
+  const addToDashboardBlocked = noSaveReason(useSaveAccess().access);
 
   // Pagination
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
@@ -394,8 +541,19 @@ export function LogsExplorer() {
 
   // Effective columns: use state if set, else derive defaults from config
   const effectiveColumns = useMemo<SelectedColumn[]>(() => {
-    return queryState.columns.length > 0 ? queryState.columns : defaultColumns(config);
+    return queryState.columns.length > 0 ? queryState.columns : defaultGridColumns(config);
   }, [queryState.columns, config]);
+  // Column widths are display-only: queries read a width-free copy whose identity changes only
+  // when the query-relevant columns do, so resizing a column never re-runs a query.
+  const queryColumnsKey = JSON.stringify(stripColumnWidths(effectiveColumns));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const queryColumns = useMemo(() => stripColumnWidths(effectiveColumns), [queryColumnsKey]);
+  const fetchState = useMemo<LogsQueryState>(
+    () => ({ ...queryState, columns: queryColumns }),
+    // Every field of LogsQueryState except `columns` (replaced by queryColumns).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queryState.search, queryState.filters, queryState.rawSql, queryState.useRawSql, queryState.limit, queryState.sort, queryColumns]
+  );
 
   // What describeGroupChange's diff last compared against — updated only when a NEW group action
   // is created (see joinGroupAction above), not on every render, so the diff reflects "what
@@ -507,14 +665,52 @@ export function LogsExplorer() {
       // in this file — encodeLogsState's own `columns.length > 0` guard (urlState.ts) then omits
       // the param entirely, and decodeLogsState leaves it unset on the receiving end, which
       // correctly falls back to that view's own defaultColumns() too.
-      columns: queryState.columns.length > 0 ? effectiveColumns : [],
+      // The default layout (view columns + Document) is also omitted, so default links stay short;
+      // a list without Document is not the default and is written out (the removal persists).
+      columns: queryState.columns.length > 0 && !isDefaultGridLayout(effectiveColumns, config) ? effectiveColumns : [],
       sort: queryState.sort,
       timeRange,
       viewId: activeView?.id,
+      interval: intervalMode,
+      // An unresolved URL field breakdown stays in the URL until the user picks another breakdown
+      // or switches view, so a link copied mid-load still carries it.
+      breakdown: breakdownToUrl(breakdownChoice, pendingBreakdownField?.id ?? pendingBreakdownFieldId),
+      refresh: refreshInterval,
+      savedSearchId,
+      resultsTab,
     });
-    setSearchParams(next, { replace: true });
+    if (tabId) {
+      next.set(TAB_PARAM, tabId);
+    }
+    // Skip no-op navigations (discovery phases re-run this effect with an unchanged URL).
+    const push = pushHistoryRef.current;
+    pushHistoryRef.current = false;
+    lastWrittenUrlRef.current = next.toString();
+    if (next.toString() !== new URLSearchParams(window.location.search).toString()) {
+      setSearchParams(next, { replace: !push });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queryState.search, queryState.filters, queryState.sort, queryState.columns, effectiveColumns, timeRange, activeView?.id]);
+  }, [queryState.search, queryState.filters, queryState.sort, queryState.columns, effectiveColumns, timeRange, activeView?.id, intervalMode, breakdownChoice, pendingBreakdownFieldId, pendingBreakdownField?.id, refreshInterval, savedSearchId, resultsTab]);
+
+  // R12-BRUSH: Back/Forward to an entry a brush pushed changes only the URL; apply its time range
+  // (the rest of the state is read once at mount). Our own writes are recognised and skipped.
+  useEffect(() => {
+    const last = lastWrittenUrlRef.current;
+    if (last === null || searchParams.toString() === last) {
+      return;
+    }
+    const prev = new URLSearchParams(last);
+    if (searchParams.get('from') === prev.get('from') && searchParams.get('to') === prev.get('to')) {
+      return;
+    }
+    const decoded = decodeLogsState(searchParams).timeRange;
+    if (decoded) {
+      // Syncing from an external system (browser history), once per Back/Forward.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setTimeRange(decoded);
+    }
+  }, [searchParams]);
+
 
   const resolvedInterval = useMemo<ResolvedInterval>(
     () => resolveInterval(intervalMode, timeRange),
@@ -526,6 +722,121 @@ export function LogsExplorer() {
     [volumeData]
   );
 
+  // Runs a document-list query. For the default newest-first time sort it goes through the
+  // windowed search; everything else (non-time sort, raw SQL, no time field) is the single query.
+  // The last window width that filled a page seeds the next call (load-more starts there).
+  const windowHintRef = useRef<number | undefined>(undefined);
+  // SQL of the list / histogram query as last issued (PERF-URLQ: the post-discovery reconcile
+  // below re-runs only a query whose SQL would now differ).
+  const lastLogsSqlRef = useRef<string | null>(null);
+  const lastVolSqlRef = useRef<string | null>(null);
+  const runListQuery = useCallback(
+    async (
+      sql: string,
+      limit: number,
+      state: LogsQueryState,
+      opts: { refId?: string; signal?: AbortSignal; op: 'logs' | 'loadMore'; trace?: SpanHandle }
+    ) => {
+      const base = { datasourceUid: config.datasourceUid, sql, ...opts, group: `list-${++listGroup}` };
+      if (!isNewestFirstSort(config, state)) {
+        return runQueryRows({ ...base, timeRange });
+      }
+      const res = await fetchNewestFirst({
+        fromMs: timeRange.from.valueOf(),
+        toMs: timeRange.to.valueOf(),
+        limit,
+        signal: opts.signal,
+        plan: opts.op === 'loadMore' && windowHintRef.current ? { firstMs: windowHintRef.current } : undefined,
+        run: (r) => runQueryRows({ ...base, timeRange: narrowTimeRange(timeRange, r.fromMs) }),
+      });
+      windowHintRef.current = res.windowMs;
+      return res.rows;
+    },
+    [config, timeRange]
+  );
+
+  // R12-FLICK: what the loaded rows were fetched with, so adding a column can fetch just that
+  // column by row id instead of re-running the search (see tryAddColumns).
+  const loadedRef = useRef<{
+    config: typeof config; run: unknown; search: string; filters: unknown; rawSql: string; useRawSql: boolean;
+    limit: number; sort: unknown; colIds: Set<string>;
+  } | null>(null);
+  const rowsRef = useRef<LogRow[]>([]);
+  useEffect(() => {
+    rowsRef.current = rawRows;
+  }, [rawRows]);
+
+  // Column add/remove/reorder with everything else unchanged: the rows on screen are the answer, so
+  // fetch only the missing columns for them by row id (`_part` + `_part_offset`) and merge. Returns
+  // null when that is not possible (raw SQL, no row ids, Document column, too many rows, anything
+  // else changed): the caller runs the whole list query as before. A failed or mismatching lookup
+  // (a merge moved a part) also falls back to the whole query.
+  const tryAddColumns = useCallback((): Promise<void> | null => {
+    const last = loadedRef.current;
+    const cur = fetchState;
+    if (
+      !last || cur.useRawSql || last.config !== config || last.run !== runListQuery || last.search !== cur.search ||
+      last.filters !== cur.filters || last.rawSql !== cur.rawSql || last.useRawSql !== cur.useRawSql ||
+      last.limit !== cur.limit || last.sort !== cur.sort || !config.datasourceUid || rowsKey !== viewDataKey(config)
+    ) {
+      return null;
+    }
+    const missing = missingColumns(cur.columns, last.colIds);
+    if (!missing) {
+      return null;
+    }
+    const rowsNow = rowsRef.current;
+    if (missing.length === 0) {
+      // Only removed / reordered / resized: nothing to fetch.
+      runAbortRef.current?.abort();
+      ++runRef.current;
+      setLoading(false);
+      return Promise.resolve();
+    }
+    const sql = buildColumnsByRowIdQuery(config, missing, rowsNow);
+    if (!sql) {
+      return null;
+    }
+    const runId = ++runRef.current;
+    runAbortRef.current?.abort();
+    const abortController = new AbortController();
+    runAbortRef.current = abortController;
+    setLoading(true);
+    return (async () => {
+      let merged: LogRow[] | null = null;
+      try {
+        const fetched = await runQueryRows({
+          datasourceUid: config.datasourceUid, sql, refId: 'cols', op: 'logs', signal: abortController.signal, timeRange,
+        });
+        merged = mergeColumnRows(config, rowsNow, fetched, missing);
+      } catch {
+        merged = null;
+      }
+      if (runRef.current !== runId) {
+        return;
+      }
+      if (!merged) {
+        await fetchLogs();
+        return;
+      }
+      const out = merged;
+      // The merge copies rows; copies of full rows are full rows.
+      markFullRows(out.filter((_, i) => isFullRow(rowsNow[i])));
+      setRows(out);
+      last.colIds = new Set([...last.colIds, ...missing.map((c) => c.id)]);
+      setSelectedRow((prev) => {
+        if (!prev) {
+          return prev;
+        }
+        const key = logRowKey(prev, config);
+        return out.find((r) => logRowKey(r, config) === key) ?? null;
+      });
+      setLoading(false);
+    })();
+    // fetchLogs is declared below; the closure only calls it later, never during render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config, fetchState, runListQuery, rowsKey, timeRange]);
+
   // Logs/grid query only. Deps intentionally include effectiveColumns (a column add/remove does
   // need to re-run this — the grid projection's SELECT list is exactly the displayed columns) but
   // NOT the volume-only inputs (intervalMode/breakdown) — see fetchVolume below for why those are
@@ -533,6 +844,7 @@ export function LogsExplorer() {
   const fetchLogs = useCallback(async () => {
     if (!config.datasourceUid) {
       setError('No ClickHouse datasource configured. Go to Configuration to set it up.');
+      setRowsKey(viewDataKey(config));
       return;
     }
     const runId = ++runRef.current;
@@ -545,6 +857,7 @@ export function LogsExplorer() {
     const action = actionRef.current ?? undefined;
     setLoading(true);
     setError(null);
+    setLogsError(null);
     // A new list query invalidates any previously hydrated detail rows/pages — they were
     // fetched under the old filters/time range/sort and would otherwise mismatch the new rows.
     // Exception: the currently-open drawer's row. With the drawer now blocking on hydration
@@ -562,23 +875,20 @@ export function LogsExplorer() {
     hydratingPagesRef.current = new Set();
 
     try {
-      const stateWithCols: LogsQueryState = {
-        ...queryState,
-        columns: effectiveColumns,
-      };
+      const stateWithCols: LogsQueryState = fetchState;
       // Fall back to the builder-generated query if rawSql is empty (e.g. raw mode was just
       // enabled and nothing has been explicitly run yet) — never send a blank query. Builder-mode
       // requests project only the grid's columns (no SELECT *) — the drawer lazily hydrates the
       // full row per page instead (see hydratePage below). Raw-SQL mode is untouched: whatever
       // the user wrote runs as-is, and the drawer reads straight off those rows, same as before.
-      const sql = queryState.useRawSql
-        ? queryState.rawSql || buildLogsQuery(config, stateWithCols, { limit: INITIAL_FETCH, offset: 0 }, undefined, fieldIndexRef.current)
-        : buildLogsQuery(config, stateWithCols, { limit: INITIAL_FETCH, offset: 0 }, { projection: 'grid' }, fieldIndexRef.current);
+      const sql = fetchState.useRawSql
+        ? fetchState.rawSql || buildLogsQuery(config, stateWithCols, { limit: INITIAL_FETCH, offset: 0 }, undefined, fieldIndexRef.current)
+        : buildLogsQuery(config, stateWithCols, { limit: INITIAL_FETCH, offset: 0 }, { projection: 'grid', rowIds: true }, fieldIndexRef.current);
 
-      const logRows = await runQueryRows({
-        datasourceUid: config.datasourceUid,
-        sql,
-        timeRange,
+      // Newest-first sort on a builder query: search the most recent window first and widen only
+      // until the page is full (same rows as the single query; see data/windowedSearch.ts).
+      lastLogsSqlRef.current = sql;
+      const logRows = await runListQuery(sql, INITIAL_FETCH, fetchState, {
         refId: 'logs',
         signal: abortController.signal,
         op: 'logs',
@@ -593,9 +903,18 @@ export function LogsExplorer() {
       // fetchLogs, since the query time above is already covered by its own span — this one starts
       // exactly where "we have the data, now we have to paint it" begins.
       pendingRenderSpanRef.current = action?.child('render', 'render') ?? null;
+      if (!fetchState.useRawSql && fetchState.columns.some(isDocumentColumn)) {
+        markFullRows(logRows);
+      }
       setRows(logRows);
+      loadedRef.current = {
+        config, run: runListQuery, search: fetchState.search, filters: fetchState.filters, rawSql: fetchState.rawSql,
+        useRawSql: fetchState.useRawSql, limit: fetchState.limit, sort: fetchState.sort,
+        colIds: new Set(fetchState.columns.map((c) => c.id)),
+      };
+      setRowsKey(viewDataKey(config));
       setCurrentPage(0);
-      setHasMore(!queryState.useRawSql && logRows.length === INITIAL_FETCH);
+      setHasMore(!fetchState.useRawSql && logRows.length === INITIAL_FETCH);
       // Any query re-run (auto-refresh, filter/search/time-range change) replaces `rows` with
       // fresh row objects — the open detail panel's `selectedRow` would otherwise keep pointing
       // at a now-detached old object, invisible in the new array, collapsing the panel down to
@@ -611,7 +930,15 @@ export function LogsExplorer() {
       });
     } catch (err) {
       if (runRef.current === runId) {
-        setError(errMsg(err));
+        const msg = errMsg(err);
+        setError(msg);
+        // Stale rows must not look like the answer to the failed query.
+        setLogsError(msg);
+        loadedRef.current = null;
+        setRows([]);
+        setRowsKey(viewDataKey(config));
+        setHasMore(false);
+        setSelectedRow(null);
       }
     } finally {
       if (runRef.current === runId) {
@@ -620,7 +947,7 @@ export function LogsExplorer() {
     }
     // fieldIndex intentionally excluded — read via fieldIndexRef instead (see its declaration
     // above): this query must run once immediately on mount, not wait for async field discovery.
-  }, [config, queryState, timeRange, effectiveColumns]);
+  }, [config, fetchState, runListQuery]);
 
   // Volume/histogram query only. Deps deliberately narrower than fetchLogs: buildVolumeQuery
   // never reads state.columns, state.sort, or raw-SQL mode (see queryBuilder.ts), so a column
@@ -629,6 +956,35 @@ export function LogsExplorer() {
   const fetchVolume = useCallback(async () => {
     if (!config.datasourceUid || !caps.hasTime) {
       setVolumeData([]);
+      setVolStatus('done');
+      setVolError(null);
+      if (config.datasourceUid && config.logsTable) {
+        // No time field: one count() for "Documents (N)" instead of a histogram.
+        const countSql = buildCountQuery(config, queryState, fieldIndexRef.current);
+        const countRun = ++volRunRef.current;
+        volAbortRef.current?.abort();
+        const countAbort = new AbortController();
+        volAbortRef.current = countAbort;
+        try {
+          const res = await runQueryRows({
+            datasourceUid: config.datasourceUid,
+            sql: countSql,
+            timeRange,
+            refId: 'count',
+            signal: countAbort.signal,
+            op: 'volume',
+            trace: actionRef.current ?? undefined,
+          });
+          if (volRunRef.current === countRun) {
+            setNoTimeCount({ sql: countSql, count: Number(res[0]?.['count'] ?? 0) });
+          }
+        } catch {
+          // The total is optional context: without it the footer keeps "rows loaded+".
+          if (volRunRef.current === countRun) {
+            setNoTimeCount(null);
+          }
+        }
+      }
       return;
     }
     const runId = ++volRunRef.current;
@@ -638,6 +994,7 @@ export function LogsExplorer() {
     // See the matching comment in fetchLogs above.
     const action = actionRef.current ?? undefined;
     setVolLoading(true);
+    setVolError(null);
     try {
       const resolved = resolveInterval(intervalMode, timeRange);
       const volSql = buildVolumeQuery(config, queryState, {
@@ -645,6 +1002,7 @@ export function LogsExplorer() {
         breakdown: resolveVolumeBreakdown(breakdown, config),
       }, fieldIndexRef.current);
 
+      lastVolSqlRef.current = volSql;
       const volRows = await runQueryRows({
         datasourceUid: config.datasourceUid,
         sql: volSql,
@@ -673,18 +1031,20 @@ export function LogsExplorer() {
         .sort(([a], [b]) => a - b)
         .map(([time, levels]) => ({ time, levels }));
       setVolumeData(fillEmptyBuckets(volPoints, resolved, timeRange));
+      setVolStatus('done');
     } catch (err) {
       if (volRunRef.current === runId) {
         // Also clear volumeData: a failed refetch must not leave the previous time range's bars
         // on screen under a new range/filter — that reads as a (wrong) real answer, not an error.
         setVolumeData([]);
+        setVolStatus('error');
         const rawMsg = errMsg(err);
         // ClickHouse's timeout_overflow_mode = 'throw' (see VOLUME_QUERY_SETTINGS) surfaces as
         // this substring — reword it into something the user can act on instead of a raw
         // ClickHouse error string.
-        setError(
+        setVolError(
           /timeout exceeded|TIMEOUT_EXCEEDED/i.test(rawMsg)
-            ? 'Histogram query exceeded its 60s budget — narrow the time range or choose a coarser interval.'
+            ? `Histogram query exceeded its ${config.queryTimeoutSeconds ?? DEFAULT_QUERY_TIMEOUT_SECONDS}s budget — narrow the time range or choose a coarser interval.`
             : rawMsg
         );
       }
@@ -708,6 +1068,21 @@ export function LogsExplorer() {
   // those three triggers in the diagnostics drawer's activity list — see each call site below.
   // actionRef is set synchronously right before, and cleared synchronously right after, the two
   // fetch calls it wraps — see actionRef's declaration for why that ordering is what makes it safe.
+  // SHARED-PERF-01: stop waiting for the running list + histogram queries. Bumping the run ids
+  // makes the aborted calls' catch/finally blocks no-ops; ClickHouse may still finish the query.
+  const cancelQueries = useCallback(() => {
+    runRef.current++;
+    volRunRef.current++;
+    runAbortRef.current?.abort();
+    volAbortRef.current?.abort();
+    setLoading(false);
+    setVolLoading(false);
+    setVolStatus((s) => (s === 'pending' ? 'error' : s));
+  }, []);
+  // R5-TABS: switching session tabs (or leaving Discover) remounts this page; stop its queries so
+  // a slow tab can't hold Grafana's few concurrent query slots and stall the next one.
+  useAbortOnUnmount([runAbortRef, volAbortRef], [runRef, volRunRef]);
+
   const executeQuery = useCallback(
     (actionName?: string) => {
       // Defensive, not just stylistic: RefreshPicker's onRefresh is typed () => void, but at
@@ -743,17 +1118,38 @@ export function LogsExplorer() {
   // discovery finishes, re-run — but only once, and only if there's something to reconcile —
   // rather than on every fields update, or this reintroduces the doubling this change removes.
   useEffect(() => {
-    if (fieldsState.loading || didReconcileForDiscoveryRef.current) {
+    if (fieldsState.loading || fieldsState.complete === false || didReconcileForDiscoveryRef.current) {
       return;
     }
     didReconcileForDiscoveryRef.current = true;
     if (queryState.filters.length > 0 || queryState.search.trim()) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      fetchLogs();
-      fetchVolume();
+      // PERF-URLQ: compile what each query would be with the discovered index and re-run only
+      // those whose SQL differs from what already ran (a config-column search compiles the same).
+      const nextLogs = fetchState.useRawSql
+        ? fetchState.rawSql || buildLogsQuery(config, fetchState, { limit: INITIAL_FETCH, offset: 0 }, undefined, fieldIndex)
+        : buildLogsQuery(config, fetchState, { limit: INITIAL_FETCH, offset: 0 }, { projection: 'grid', rowIds: true }, fieldIndex);
+      const resolved = resolveInterval(intervalMode, timeRange);
+      const nextVolume = buildVolumeQuery(
+        config,
+        queryState,
+        { interval: { unit: resolved.unit, value: resolved.value }, breakdown: resolveVolumeBreakdown(breakdown, config) },
+        fieldIndex
+      );
+      const targets = discoveryReconcileTargets({
+        prevLogs: lastLogsSqlRef.current,
+        nextLogs,
+        prevVolume: caps.hasTime ? lastVolSqlRef.current : nextVolume,
+        nextVolume,
+      });
+      if (targets.logs) {
+        fetchLogs();
+      }
+      if (targets.volume) {
+        fetchVolume();
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fieldsState.loading]);
+  }, [fieldsState.loading, fieldsState.complete]);
 
   // Fetches the full ('full' projection) rows for one grid page, so the detail drawer can show
   // Map attribute columns / "All fields" / JSON without the live list query paying SELECT *'s
@@ -764,7 +1160,7 @@ export function LogsExplorer() {
   // from "fetched fine" without racing hydratedRowsRef's post-commit sync.
   const hydratePage = useCallback(
     async (pageIndex: number, targetKey?: string): Promise<boolean> => {
-      if (queryState.useRawSql || !config.datasourceUid) {
+      if (fetchState.useRawSql || !config.datasourceUid) {
         return false;
       }
       if (hydratedPagesRef.current.has(pageIndex) || hydratingPagesRef.current.has(pageIndex)) {
@@ -774,10 +1170,7 @@ export function LogsExplorer() {
       const runId = runRef.current;
       setDetailLoading(true);
       try {
-        const stateWithCols: LogsQueryState = {
-          ...queryState,
-          columns: effectiveColumns,
-        };
+        const stateWithCols: LogsQueryState = fetchState;
         const sql = buildLogsQuery(
           config,
           stateWithCols,
@@ -825,16 +1218,20 @@ export function LogsExplorer() {
         }
       }
     },
-    [config, queryState, effectiveColumns, timeRange, pageSize, fieldIndex]
+    [config, fetchState, timeRange, pageSize, fieldIndex]
   );
 
-  // Fetches just the single row the detail drawer is open for (see buildLogDetailQuery's doc
-  // comment) — replaces hydratePage as the drawer-open fetch. hydratePage stays in use for the
-  // "Compare" action (genuinely needs several arbitrary rows) and as this function's own
-  // fallback when the point lookup can't find/build a match.
+  // Fetches just the single row the detail drawer is open for — by its row id when the table has
+  // one, else by its timestamp (see buildLogDetailQueries) — replaces hydratePage as the
+  // drawer-open fetch. hydratePage stays in use for the "Compare" action (genuinely needs several
+  // arbitrary rows) and as this function's own fallback when no point lookup finds a match.
   const hydrateRow = useCallback(
     async (targetRow: LogRow) => {
       if (queryState.useRawSql || !config.datasourceUid) {
+        return;
+      }
+      // Loaded with `*` (Document column shown): the row already is the full row, nothing to fetch.
+      if (isFullRow(targetRow)) {
         return;
       }
       const key = logRowKey(targetRow, config);
@@ -846,8 +1243,8 @@ export function LogsExplorer() {
       setDetailLoading(true);
       setDetailError(null);
       try {
-        const sql = buildLogDetailQuery(config, targetRow, fieldIndexRef.current);
-        if (!sql) {
+        const lookups = buildLogDetailQueries(config, targetRow);
+        if (lookups.length === 0) {
           // No timestamp mapped, or the row's timestamp couldn't be parsed — fall back to the
           // whole-page fetch rather than leaving the drawer permanently unhydrated.
           const found = await hydratePage(currentPage, key);
@@ -859,16 +1256,23 @@ export function LogsExplorer() {
           }
           return;
         }
-        const fullRows = await runQueryRows({
-          datasourceUid: config.datasourceUid,
-          sql,
-          timeRange,
-          refId: 'detail-row',
-          signal: runAbortRef.current?.signal,
-          op: 'detailRow',
-        });
-        if (runRef.current !== runId) {
-          return;
+        // Cheapest first; a miss (the row's part was merged away) moves on to the next lookup.
+        let fullRows: Array<Record<string, unknown>> = [];
+        for (const sql of lookups) {
+          fullRows = await runQueryRows({
+            datasourceUid: config.datasourceUid,
+            sql,
+            timeRange,
+            refId: 'detail-row',
+            signal: runAbortRef.current?.signal,
+            op: 'detailRow',
+          });
+          if (runRef.current !== runId) {
+            return;
+          }
+          if (fullRows.length > 0) {
+            break;
+          }
         }
         if (fullRows.length === 0) {
           // Point lookup missed (millisecond-window/core-field mismatch, or the row aged out of
@@ -939,7 +1343,6 @@ export function LogsExplorer() {
   // Auto-refresh: re-run the query on a tunable interval via RefreshPicker. Reads through
   // latestExecuteQuery (kept fresh above) rather than closing over `executeQuery` directly, so
   // the interval doesn't need to be torn down and restarted on every queryState change.
-  const [refreshInterval, setRefreshInterval] = useState<string>('30s');
   useEffect(() => {
     if (!refreshInterval || refreshInterval === RefreshPicker.offOption.value) {
       return;
@@ -978,7 +1381,7 @@ export function LogsExplorer() {
     // clearing it right after is safe (same window executeQuery relies on).
     const t = window.setTimeout(() => {
       actionRef.current = joinGroupAction();
-      const p = fetchLogs();
+      const p = tryAddColumns() ?? fetchLogs();
       actionRef.current = null;
       trackGroupPromise(p);
     }, MUTATION_DEBOUNCE_MS);
@@ -1007,61 +1410,97 @@ export function LogsExplorer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fetchVolume]);
 
-  const onAddFilter = (filter: FilterPill) => {
-    dispatch({
-      type: 'SET_FILTERS',
-      filters: addFilterPill(queryState.filters, filter),
-    });
-  };
+  // Field stats popover "Break down histogram by this field" (DISC-SIDEBAR-02 / DISC-CHART-02).
+  // One place that applies a user-chosen breakdown (toolbar picker and field popover alike): it
+  // replaces any not-yet-resolved breakdown from the URL.
+  const chooseBreakdown = useCallback((b: BreakdownSel) => {
+    setPendingBreakdownFieldId(undefined);
+    setBreakdownNotice(undefined);
+    setBreakdown(b);
+  }, []);
+  const onSetFieldBreakdown = useCallback((field: FieldModel) => chooseBreakdown({ kind: 'field', field }), [chooseBreakdown]);
 
-  const logsLoadValues = useCallback(
-    (sqlExpr: string) => {
-      // queryState.search is normally already-validated (SearchBar only commits a query that
-      // parsed — see SearchBar.commit()), but a saved search or URL-restored query hasn't been
-      // re-validated yet. buildWhereConditions now throws KqlSyntaxError instead of silently
-      // degrading (see buildSearchClause), so this best-effort value lookup drops the search term
-      // rather than rejecting — a stale value list is harmless; an unhandled promise rejection on
-      // every keystroke of the value dropdown is not.
-      let conditions: string[];
+  // Stable identity: memoized action rows (drawer, field list) don't rebuild on every render.
+  const onAddFilter = useCallback((filter: FilterPill) => dispatch({ type: 'ADD_FILTER', pill: filter }), []);
+
+  // DISC-DOC-02: open the surrounding documents of a row (filters carried over, disabled).
+  const onViewSurrounding = useCallback(
+    async (row: LogRow) => {
       try {
-        conditions = buildWhereConditions(config, queryState, fieldIndex);
-      } catch {
-        conditions = buildWhereConditions(config, { ...queryState, search: '' }, fieldIndex);
+        const anchor = await resolveContextAnchor(config, row, timeRange);
+        if (!anchor || !activeView) {
+          throw new Error('This document could not be found again.');
+        }
+        locationService.push(
+          buildContextUrl({
+            viewId: activeView.id,
+            anchor,
+            filters: queryState.filters,
+            columns: queryState.columns,
+            timeRange,
+            ret: searchParams.toString(),
+            disableFilters: true,
+          })
+        );
+      } catch (e) {
+        getAppEvents().publish({
+          type: AppEvents.alertError.name,
+          payload: [`Could not open surrounding documents: ${errMsg(e)}`],
+        });
       }
-      return loadFieldValues(config, sqlExpr, {
-        table: config.logsTable,
-        conditions,
-        timeRange,
-        cacheKey: JSON.stringify([queryState.search, queryState.filters]),
-      });
     },
-    [config, queryState, timeRange, fieldIndex]
+    [config, timeRange, activeView, queryState.filters, queryState.columns, searchParams]
+  );
+  // "View single document" permalink (PARITY-GRID): same anchor identity as surrounding documents.
+  const onViewSingleDocument = useCallback(
+    async (row: LogRow) => {
+      try {
+        const anchor = await resolveContextAnchor(config, row, timeRange);
+        if (!anchor || !activeView) {
+          throw new Error('This document could not be found again.');
+        }
+        locationService.push(buildSingleDocUrl({ viewId: activeView.id, anchor, timeRange, ret: searchParams.toString() }));
+      } catch (e) {
+        getAppEvents().publish({
+          type: AppEvents.alertError.name,
+          payload: [`Could not open the document: ${errMsg(e)}`],
+        });
+      }
+    },
+    [config, timeRange, activeView, searchParams]
   );
 
-  // Search bar's Map-key dot-drilldown (SearchBar.tsx) — same filter-scoped opts shape and same
-  // shared sql/keys.ts cache as the field sidebar's FieldKeysPopover, so browsing a column from
-  // either surface warms the other instead of firing a second query.
-  const logsLoadMapKeys = useCallback(
-    (mapColumn: string) => {
-      let conditions: string[];
-      try {
-        conditions = buildWhereConditions(config, queryState, fieldIndex);
-      } catch {
-        conditions = buildWhereConditions(config, { ...queryState, search: '' }, fieldIndex);
-      }
-      return loadColumnKeys(config, mapColumn, {
-        table: config.logsTable,
-        conditions,
-        timeRange,
-        cacheKey: JSON.stringify([queryState.search, queryState.filters]),
-      });
-    },
-    [config, queryState, timeRange, fieldIndex]
+  // Matched-term highlighting in the grid (DISC-SEARCH-02): terms from the committed query and
+  // the enabled positive filters; bare terms apply to the body column.
+  const highlightTerms = useMemo(
+    () => extractHighlightTerms(queryState.search, queryState.filters, { config, fieldIndex }, queryState.useRawSql),
+    [queryState.search, queryState.filters, queryState.useRawSql, config, fieldIndex]
   );
+  const highlighterFor = useCallback(
+    (col: SelectedColumn) =>
+      // The Document column shows every field: a match on any field's term is marked.
+      isDocumentColumn(col)
+        ? compileColumnHighlighter(highlightTerms.map((t) => ({ ...t, sqlExprs: [''] })), DOCUMENT_COLUMN, '')
+        : compileColumnHighlighter(highlightTerms, col, config.columns.body),
+    [highlightTerms, config.columns.body]
+  );
+
+  // Value / Map-key suggestions for the KQL bar and filter builder, scoped to the current time
+  // range, search and filters (shared with every other input — SHARED-AUTOCOMPLETE-01).
+  const { loadValues: logsLoadValues, loadMapKeys: logsLoadMapKeys } = useAutocompleteSources({
+    config,
+    query: queryState,
+    timeRange,
+    fieldIndex,
+  });
 
   const onToggleColumn = (col: SelectedColumn) => {
-    if (effectiveColumns.some((c) => c.id === col.id)) {
-      dispatch({ type: 'REMOVE_COLUMN', id: col.id, columns: effectiveColumns });
+    // The same field may already be shown under another id (a column restored from a link); a
+    // core column showing it (Message = Body) is never toggled off from here.
+    const existing =
+      effectiveColumns.find((c) => c.id === col.id) ?? effectiveColumns.find((c) => !c.isCore && c.sqlExpr === col.sqlExpr);
+    if (existing) {
+      dispatch({ type: 'REMOVE_COLUMN', id: existing.id, columns: effectiveColumns });
     } else {
       dispatch({ type: 'ADD_COLUMN', col, columns: effectiveColumns });
     }
@@ -1078,16 +1517,24 @@ export function LogsExplorer() {
   };
 
   const onLoadSaved = (search: SavedSearch, newTimeRange?: TimeRange) => {
+    openSavedSearch(search);
     dispatch({
       type: 'LOAD_SAVED',
       state: {
         search: search.search,
-        filters: search.filters,
-        columns: search.columns,
+        // A saved search keeps the user's pinned filters on top of its own.
+        filters: mergePinnedFilters(
+          sanitizeFilterPills(Array.isArray(search.filters) ? search.filters : []),
+          loadPinnedFilters(),
+          tableKey(config.database, config.logsTable)
+        ),
+        // Saved searches are stored data, not trusted SQL: rebuild their columns too.
+        columns: sanitizeColumns(search.columns, config),
         sort: search.sort,
         useRawSql: false, // always exit raw SQL mode when loading a saved search
       },
     });
+    setInvalidQuery(null);
     if (newTimeRange) {
       setTimeRange(newTimeRange);
     }
@@ -1097,7 +1544,66 @@ export function LogsExplorer() {
     queueMicrotask(() => latestExecuteQuery.current('Load saved search'));
   };
 
+  // Opened from the URL (`ss`) in a fresh browser: a link that carries no query of its own reopens
+  // the saved search; one that does is trusted as is (its `ss` was only cleared if it was edited).
+  useEffect(() => {
+    const id = initialUrlState.savedSearchId;
+    if (!id) {
+      return;
+    }
+    let cancelled = false;
+    findSavedSearch(id).then((s) => {
+      if (cancelled) {
+        return;
+      }
+      if (!s) {
+        setSavedSearchId(undefined);
+        return;
+      }
+      onTitle?.(s.name);
+      const hasQuery =
+        initialUrlState.search !== undefined ||
+        !!initialUrlState.filters?.length ||
+        !!initialUrlState.columns?.length ||
+        !!initialUrlState.sort;
+      if (!hasQuery) {
+        onLoadSaved(s, initialUrlState.timeRange ? undefined : savedSearchTimeRange(s));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // DISC-SEARCH-03: a saved query is stored data — its filters are re-sanitized, pins stay on top.
+  const onLoadQuery = ({ query, filters, timeRange: tr }: LoadedQuery) => {
+    setInvalidQuery(null);
+    dispatch({ type: 'SET_SEARCH', value: query });
+    if (filters) {
+      const table = tableKey(config.database, config.logsTable);
+      dispatch({ type: 'SET_FILTERS', filters: mergePinnedFilters(sanitizeFilterPills(filters), loadPinnedFilters(), table) });
+    }
+    if (tr) {
+      setTimeRange(tr);
+    }
+  };
+
+  // Empty-results help: widen the range to everything the data view holds (one min / max query).
+  const searchEntireTimeRange = async (): Promise<boolean> => {
+    const bounds = await fetchTimeBounds(config, timeRange);
+    if (!bounds) {
+      return false;
+    }
+    // End is exclusive-ish (second precision of the picker): include the last event.
+    onHistogramSelectRange(bounds.fromMs, bounds.toMs + 1000);
+    return true;
+  };
+
   const onHistogramSelectRange = (fromMs: number, toMs: number) => {
+    // R12-BRUSH: a brush / bar click is a navigation (Kibana): its URL write pushes a history
+    // entry, so browser Back returns to the previous range.
+    pushHistoryRef.current = true;
     setTimeRange({
       from: dateTime(fromMs),
       to: dateTime(toMs),
@@ -1110,21 +1616,68 @@ export function LogsExplorer() {
   // 'field' and 'severity' breakdowns — severity used to be excluded here (no field to filter by
   // was more true reasoning: this callback simply didn't handle it), which is why the severity
   // breakdown couldn't be filtered from the chart at all.
-  const onHistogramBreakdownFilter = (value: string, op: '=' | '!=') => {
-    if (breakdown.kind === 'field') {
-      onAddFilter(makeFilter(breakdown.field.sqlExpr, value, op));
-    } else if (breakdown.kind === 'severity' && config.columns.severity) {
-      // buildVolumeQuery's severity breakdown no longer lower()s server-side (see queryBuilder.ts)
-      // — `value` here is the real, as-stored casing, so a plain exact-match filter is correct.
-      onAddFilter(makeFilter(config.columns.severity, value, op));
-    }
-  };
+  // Filter target for histogram segment/legend actions: the breakdown field, or the severity
+  // column (stored casing — buildVolumeQuery no longer lower()s it server-side).
+  const histogramBreakdownTarget = useMemo(
+    () =>
+      breakdown.kind === 'field'
+        ? { field: breakdown.field.sqlExpr }
+        : breakdown.kind === 'severity' && config.columns.severity
+          ? { field: config.columns.severity }
+          : undefined,
+    [breakdown, config.columns.severity]
+  );
+
+  // Discover → Lens hand-off (LENS-INTERACT-02 / DISC-CHART-03): same query, filters, time and
+  // data view; the Lens state is what Visualize would build from the field / the histogram.
+  const handoffContext = useMemo(
+    () => ({ search: queryState.search, filters: queryState.filters, timeRange, viewId: activeView?.id }),
+    [queryState.search, queryState.filters, timeRange, activeView?.id]
+  );
+  const lensContext = useMemo(() => lensContextFor(config), [config]);
+  const onVisualizeField = useCallback(
+    (field: FieldModel) => locationService.push(visualizeUrl(handoffContext, lensForField(field, lensContext))),
+    [handoffContext, lensContext]
+  );
+  const editVisualizationUrl = useMemo(() => {
+    const sev = config.columns.severity;
+    const split =
+      breakdown.kind === 'field'
+        ? lensFieldOf(breakdown.field)
+        : breakdown.kind === 'severity' && sev
+          ? { id: `col:${sev}`, sqlExpr: sev, label: sev, type: 'string' as const }
+          : undefined;
+    const lens = lensForHistogram(lensContext, split, intervalMode);
+    return lens ? visualizeUrl(handoffContext, lens) : undefined;
+  }, [breakdown, config.columns.severity, lensContext, handoffContext, intervalMode]);
+  // Toolbar "Explore in Visualize" (#16c): the histogram's chart when the view has a time field,
+  // otherwise an empty workspace — always with the same query, filters, time and data view.
+  const exploreInVisualizeUrl = useMemo(
+    () => editVisualizationUrl ?? visualizeUrl(handoffContext),
+    [editVisualizationUrl, handoffContext]
+  );
+  // The tab's last search context, for Visualize opened from Grafana's side menu (#16c).
+  const searchParamsKey = searchParams.toString();
+  useEffect(() => {
+    rememberSearchContext(new URLSearchParams(searchParamsKey));
+  }, [searchParamsKey]);
+
+  // Matching documents, from the histogram's count (no extra query); unknown for raw SQL / no time field.
+  const totalDocs = !caps.hasTime && !queryState.useRawSql && noTimeCount && noTimeCount.count >= rows.length
+    ? noTimeCount.count
+    : knownTotal({
+    hasHistogram: caps.hasTime,
+    rawSql: queryState.useRawSql,
+    volLoading,
+    histogramCount: totalEvents,
+    loaded: rows.length,
+  });
 
   // Lazy-fetch rows beyond the initial buffer when the user pages past it.
   const ensureRows = useCallback(
     async (page: number, currentPageSize: number, currentRows: LogRow[], currentHasMore: boolean) => {
       const needed = (page + 1) * currentPageSize;
-      if (currentRows.length >= needed || !currentHasMore || queryState.useRawSql) {
+      if (currentRows.length >= needed || !currentHasMore || fetchState.useRawSql) {
         return currentRows;
       }
       if (!config.datasourceUid) {
@@ -1134,32 +1687,35 @@ export function LogsExplorer() {
       setFetchingMore(true);
       const runId = runRef.current;
       try {
-        const stateWithCols: LogsQueryState = {
-          ...queryState,
-          columns: effectiveColumns,
-        };
-        const chunkSize = needed - currentRows.length;
+        const stateWithCols: LogsQueryState = fetchState;
+        // Fetch at least LOAD_MORE_CHUNK rows so paging does not cost one round trip per page.
+        const chunkSize = Math.max(needed - currentRows.length, LOAD_MORE_CHUNK);
         // Load-more chunks are builder-mode only (raw-SQL is excluded above), so narrow the
         // same way the initial fetch in executeQuery does.
         const sql = buildLogsQuery(
           config,
           stateWithCols,
           { limit: chunkSize, offset: currentRows.length },
-          { projection: 'grid' },
+          { projection: 'grid', rowIds: true },
           fieldIndex
         );
-        const chunk = await runQueryRows({
-          datasourceUid: config.datasourceUid,
-          sql,
-          timeRange,
+        const chunk = await runListQuery(sql, chunkSize, fetchState, {
           signal: runAbortRef.current?.signal,
           op: 'loadMore',
         });
         if (runRef.current !== runId) {
           return currentRows;
         }
+        if (stateWithCols.columns.some(isDocumentColumn)) {
+          markFullRows(chunk);
+        }
         const merged = [...currentRows, ...chunk];
         setRows(merged);
+        if (loadedRef.current) {
+          // The new chunk carries only today's columns: an older extra column is no longer everywhere.
+          const now = new Set(fetchState.columns.map((c) => c.id));
+          loadedRef.current.colIds = new Set([...loadedRef.current.colIds].filter((id) => now.has(id)));
+        }
         setHasMore(chunk.length === chunkSize);
         return merged;
       } catch {
@@ -1168,7 +1724,7 @@ export function LogsExplorer() {
         setFetchingMore(false);
       }
     },
-    [config, queryState, timeRange, effectiveColumns, fieldIndex]
+    [config, fetchState, fieldIndex, runListQuery]
   );
 
   const onPageChange = useCallback(
@@ -1187,6 +1743,13 @@ export function LogsExplorer() {
     },
     [ensureRows, pageSize, rows, hasMore]
   );
+
+  const onLoadAll = useCallback(() => {
+    if (totalDocs === undefined || pageSize <= 0) {
+      return;
+    }
+    void ensureRows(Math.ceil(totalDocs / pageSize) - 1, pageSize, rows, hasMore);
+  }, [totalDocs, pageSize, ensureRows, rows, hasMore]);
 
   const onPageSizeChange = useCallback((size: number) => {
     setPageSize(size);
@@ -1221,9 +1784,52 @@ export function LogsExplorer() {
     () => rows.slice(currentPage * pageSize, currentPage * pageSize + pageSize),
     [rows, currentPage, pageSize]
   );
-  // Reference-equality lookup — pageRows are slices of the same row objects, so this holds
-  // even across re-renders as long as selectedRow came from onRowClick(row).
-  const selectedIndex = selectedRow ? pageRows.indexOf(selectedRow) : -1;
+
+  // PgUp / PgDn in the grid: one page back or forward, within what exists. One step at a time:
+  // presses while a page is still loading are ignored, so held keys can't race duplicate fetches.
+  const pageStepBusy = useRef(false);
+  const onPageStep = useCallback(
+    (delta: 1 | -1): boolean => {
+      const next = currentPage + delta;
+      const lastLoadedPage = Math.max(0, Math.ceil(rows.length / pageSize) - 1);
+      if (pageStepBusy.current || next < 0 || (delta > 0 && next > lastLoadedPage && !hasMore)) {
+        return false;
+      }
+      pageStepBusy.current = true;
+      Promise.resolve(onPageChange(next)).finally(() => {
+        pageStepBusy.current = false;
+      });
+      return true;
+    },
+    [currentPage, rows.length, pageSize, hasMore, onPageChange]
+  );
+  // Document navigation (DISC-DOC-01) walks every loaded row, not just this grid page, and
+  // fetches the next chunk when stepping past the last loaded one (Kibana pages through the whole
+  // sample). Reference-equality lookup: pageRows are slices of the same row objects.
+  const selectedIndex = selectedRow ? rows.indexOf(selectedRow) : -1;
+  const docNav = docNavTargets(selectedIndex, rows.length, hasMore && !queryState.useRawSql, totalDocs);
+  const docNavBusy = useRef(false);
+  const goToDoc = useCallback(
+    async (index: number) => {
+      if (docNavBusy.current || index < 0) {
+        return;
+      }
+      docNavBusy.current = true;
+      try {
+        const runIdAtStart = runRef.current;
+        const list = index < rows.length ? rows : await ensureRows(pageOfIndex(index, pageSize), pageSize, rows, hasMore);
+        if (runRef.current !== runIdAtStart || !list[index]) {
+          return;
+        }
+        setSelectedRow(list[index]);
+        // The grid follows the open document, so its row stays highlighted.
+        setCurrentPage(pageOfIndex(index, pageSize));
+      } finally {
+        docNavBusy.current = false;
+      }
+    },
+    [rows, ensureRows, pageSize, hasMore]
+  );
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -1258,13 +1864,17 @@ export function LogsExplorer() {
     if (queryState.useRawSql) {
       return selectedRow;
     }
+    if (isFullRow(selectedRow)) {
+      return fullRowFromGrid(selectedRow, config);
+    }
     return hydratedRows.get(logRowKey(selectedRow, config));
   }, [selectedRow, hydratedRows, queryState.useRawSql, config]);
 
   return (
-    <FieldsContext.Provider value={fieldsState}>
-      <PluginPage layout={PageLayoutType.Custom} pageNav={{ text: 'Logs' }}>
+    <FieldsContext.Provider value={shownFields}>
+      <PluginPage layout={PageLayoutType.Custom}>
       <div ref={containerRef} className={styles.container} style={{ height: availableHeight }}>
+        {tabStrip}
         {/* Row 1: view picker + add filter + search (left/center) + saved/dashboard/time/refresh
             (right) — condensed onto one line (Kibana Discover style) so the table below gets the
             vertical space the search bar's own row used to take. SearchBar itself is the
@@ -1272,55 +1882,61 @@ export function LogsExplorer() {
             width the fixed-size controls around it don't need. `.header`'s existing flex-wrap
             still applies on narrow viewports — DOM order means TimeRangePicker/RefreshPicker (the
             last items) wrap to a second line first, not SearchBar. */}
-        <div className={styles.header}>
-          <DataViewPicker />
-          <AddFilterPopover loadValues={logsLoadValues} onAddFilter={onAddFilter} />
-          {/* SearchBar's own root has width:100% (right for its old standalone row), which alone
-              wouldn't grow to fill the remaining space in this shared flex row — wrap it so it
-              does, independent of SearchBar's internal styling. */}
-          <div className={styles.headerSearchWrap}>
-            <SearchBar
-              value={queryState.search}
-              onChange={(v) => dispatch({ type: 'SET_SEARCH', value: v })}
-              onSearch={() => {}}
-              loadValues={logsLoadValues}
-              loadMapKeys={logsLoadMapKeys}
-            />
-          </div>
-          {/* Grouped so they wrap together as one atomic unit when the row runs out of width —
-              without this, flex-wrap can strand RefreshPicker alone on its own line while
-              TimeRangePicker (which fit) stays on line 1, separating a control from the time
-              range it refreshes. */}
-          <div className={styles.headerTimeGroup}>
-            {caps.hasTime && (
-              <TimeRangePicker
-                value={timeRange}
-                onChange={(range) => setTimeRange(range)}
-                onChangeTimeZone={() => {}}
-                onChangeFiscalYearStartMonth={() => {}}
-                onMoveBackward={() => setTimeRange(shiftTimeRange(timeRange, -1))}
-                onMoveForward={() => setTimeRange(shiftTimeRange(timeRange, 1))}
-                onZoom={() => setTimeRange(zoomOutTimeRange(timeRange))}
-                timeZone="browser"
-                fiscalYearStartMonth={0}
+        <QueryBar
+          search={queryState.search}
+          filters={queryState.filters}
+          timeRange={timeRange}
+          dataViewId={activeView?.id}
+          pinTable={tableKey(config.database, config.logsTable)}
+          loadValues={logsLoadValues}
+          loadMapKeys={logsLoadMapKeys}
+          onSearch={(v) => dispatch({ type: 'SET_SEARCH', value: v })}
+          onInvalidQuery={setInvalidQuery}
+          onFiltersChange={(f) => dispatch({ type: 'SET_FILTERS', filters: f })}
+          onAddFilter={onAddFilter}
+          onClearAll={() => {
+            dispatch({ type: 'SET_SEARCH', value: '' });
+            dispatch({ type: 'SET_FILTERS', filters: [] });
+          }}
+          onLoadQuery={onLoadQuery}
+          explore={
+            <LinkButton href={exploreInVisualizeUrl} size="sm" variant="secondary" fill="outline" icon="chart-line">
+              Explore in Visualize
+            </LinkButton>
+          }
+          time={
+            caps.hasTime ? (
+              <QueryTimeControls
+                timeRange={timeRange}
+                onTimeChange={setTimeRange}
+                onRefresh={() => executeQuery('Refresh')}
+                refreshInterval={refreshInterval}
+                onIntervalChanged={setRefreshInterval}
+                loading={loading}
               />
-            )}
-            <RefreshPicker
-              onRefresh={() => executeQuery('Refresh')}
-              onIntervalChanged={setRefreshInterval}
-              value={refreshInterval}
-              isLoading={loading}
-              tooltip="Refresh"
-              isOnCanvas
-            />
-          </div>
-        </div>
+            ) : undefined
+          }
+        />
+
+        <QueryProgress active={loading || volLoading} onCancel={cancelQueries} />
+
+        {missingLinkView && (
+          <Alert
+            className={styles.notice}
+            severity="warning"
+            title="This link's data view isn't available in this browser"
+            onRemove={() => setMissingLinkView(undefined)}
+          >
+            {`The link uses data view "${missingLinkView}". Personal data views are stored in the browser that created them, so this one can't be opened here. Showing "${activeView?.name ?? 'the default data view'}" instead; ask the sender to share the data view or use a shared one.`}
+          </Alert>
+        )}
 
         {/* Filter pills */}
         {queryState.filters.length > 0 && (
           <div className={styles.pills}>
             <FilterPills
               filters={queryState.filters}
+              pinTable={tableKey(config.database, config.logsTable)}
               onChange={(f) => dispatch({ type: 'SET_FILTERS', filters: f })}
               loadValues={logsLoadValues}
             />
@@ -1333,7 +1949,8 @@ export function LogsExplorer() {
           timeRange={timeRange}
           activeViewId={activeView?.id}
           onLoadSaved={onLoadSaved}
-          canAddToDashboard={canAddToDashboard}
+          onSavedSearchSaved={openSavedSearch}
+          addToDashboardBlocked={addToDashboardBlocked}
           onOpenAddToDashboard={() => setAddToDashboardOpen(true)}
           onToggleRawSql={onToggleRawSql}
           showSqlInspect={showSqlInspect}
@@ -1343,13 +1960,14 @@ export function LogsExplorer() {
           onRunRawSql={runRawSql}
           builderSql={builderSql}
           onOpenDiagnostics={() => setShowDiagnostics(true)}
+          session={{ config, queryState: { ...queryState, columns: effectiveColumns }, rawColumns: queryState.columns, timeRange, index: fieldIndex, viewId: activeView?.id, viewName: activeView?.name }}
         />
         {showDiagnostics && <DiagnosticsDrawer onClose={() => setShowDiagnostics(false)} />}
 
         {/* Error banner */}
-        {error && (
+        {(error ?? volError) && (
           <div className={styles.error}>
-            <strong>Query error:</strong> {error}
+            <strong>Query error:</strong> {error ?? volError}
           </div>
         )}
 
@@ -1379,6 +1997,8 @@ export function LogsExplorer() {
                   onToggleColumn={onToggleColumn}
                   onAddFilter={onAddFilter}
                   onCollapse={() => setSidebarCollapsed(true)}
+                  onSetBreakdown={onSetFieldBreakdown}
+                  onVisualize={onVisualizeField}
                 />
               </div>
               <div {...splitterProps} className={cx(splitterProps.className, styles.splitterHandle)} />
@@ -1386,32 +2006,8 @@ export function LogsExplorer() {
           )}
 
           <div {...(sidebarCollapsed ? {} : resultsPaneProps)} className={cx(sidebarCollapsed ? undefined : resultsPaneProps.className, styles.results)}>
-            {/* Only overlay when we already have rows to show underneath (a refetch) —
-                the initial-load case is handled by LogsTable's own loading state, so the
-                two never show at once. */}
-            {loading && rows.length > 0 && (
-              <div className={styles.loadingOverlay}>
-                <div className={styles.loadingContent}>
-                  <Spinner size="xl" />
-                  <span className={styles.loadingText}>Running query…</span>
-                </div>
-              </div>
-            )}
-            <div
-              {...(selectedRow ? detailSplitterProps : {})}
-              className={cx(styles.tableDetailSplit, selectedRow && detailSplitterProps.className)}
-            >
-              <div
-                {...(selectedRow ? tablePaneProps : {})}
-                style={
-                  selectedRow && detailExpanded
-                    ? { ...tablePaneProps.style, flexGrow: 0, flexBasis: '12%' }
-                    : selectedRow
-                    ? tablePaneProps.style
-                    : undefined
-                }
-                className={cx(styles.tablePane, selectedRow && tablePaneProps.className)}
-              >
+            <div className={styles.tableDetailSplit}>
+              <div className={styles.tablePane} data-testid="results-pane" data-refreshing={isRefreshingRows(loading, rows.length) ? 'true' : 'false'}>
                 {/* Histogram + toolbar live inside the table pane (not the results pane as a
                     whole) so they shrink along with the table when the detail panel opens,
                     instead of spanning the full width behind it. */}
@@ -1422,18 +2018,39 @@ export function LogsExplorer() {
                   onIntervalModeChange={setIntervalMode}
                   timeRange={timeRange}
                   breakdown={breakdown}
-                  onBreakdownChange={setBreakdown}
+                  onBreakdownChange={chooseBreakdown}
                   volumeData={volumeData}
                   volLoading={volLoading}
+                  volStatus={volStatus}
+                  hasRows={rows.length > 0 && !fetchState.useRawSql}
+                  onRetry={() => latestExecuteQuery.current('Retry')}
                   totalEvents={totalEvents}
                   resolvedInterval={resolvedInterval}
                   onSelectRange={onHistogramSelectRange}
-                  onBreakdownFilter={onHistogramBreakdownFilter}
+                  breakdownTarget={histogramBreakdownTarget}
+                  editVisualizationUrl={editVisualizationUrl}
+                  onAddFilter={onAddFilter}
                   collapsed={histogramCollapsed}
                   onToggleCollapsed={() => setHistogramCollapsed((v) => !v)}
+                  invalidQuery={!!invalidQuery}
+                  breakdownNotice={breakdownNotice}
+                  onDismissBreakdownNotice={() => setBreakdownNotice(undefined)}
                 />
                 <div className={styles.tableToolbar}>
-                  {compareSelection.size >= 2 && (
+                  <RadioButtonGroup<ResultsTab>
+                    size="sm"
+                    aria-label="Results view"
+                    options={RESULTS_TABS}
+                    value={resultsTab}
+                    onChange={(tab) => {
+                      setResultsTab(tab);
+                      if (tab !== 'documents') {
+                        setSelectedRow(null);
+                        setDetailExpanded(false);
+                      }
+                    }}
+                  />
+                  {resultsTab === 'documents' && compareSelection.size >= 2 && (
                     <Button
                       variant="secondary"
                       size="sm"
@@ -1449,55 +2066,79 @@ export function LogsExplorer() {
                       Compare ({compareSelection.size})
                     </Button>
                   )}
-                  <label className={styles.wrapToggleLabel}>
-                    <Switch value={wrapLines} onChange={(e) => setWrapLines(e.currentTarget.checked)} />
-                    Wrap lines
-                  </label>
+                  {resultsTab === 'documents' && <GridDisplayOptions value={gridDisplay} onChange={setGridDisplay} />}
                   <div className={styles.headerSpacer} />
                 </div>
-                <LogsTable
-                  rows={pageRows}
-                  loading={loading && rows.length === 0}
-                  columns={effectiveColumns}
-                  sort={queryState.sort}
-                  onRowClick={(row) => {
-                    if (selectedRow === row) {
-                      setSelectedRow(null);
-                      setDetailExpanded(false);
-                    } else {
-                      setSelectedRow(row);
+                {resultsTab === 'fieldStats' && (
+                  <FieldStatsTab
+                    queryState={{ ...queryState, columns: effectiveColumns }}
+                    timeRange={timeRange}
+                    onAddFilter={onAddFilter}
+                    onVisualize={onVisualizeField}
+                  />
+                )}
+                {resultsTab === 'documents' && (
+                  <>
+                  <LogsTable
+                    rows={invalidQuery ? [] : pageRows}
+                    loading={showBlockingPlaceholder(loading, rowsStale, rows.length, !!invalidQuery)}
+                    emptyState={
+                      <NoResults
+                        error={invalidQuery ?? logsError}
+                        onSearchEntireRange={caps.hasTime ? searchEntireTimeRange : undefined}
+                        onRetry={invalidQuery ? undefined : () => latestExecuteQuery.current('Retry')}
+                      />
                     }
-                  }}
-                  onSort={(col) => dispatch({ type: 'SET_SORT', col })}
-                  onRemoveColumn={(col) => dispatch({ type: 'REMOVE_COLUMN', id: col.id, columns: effectiveColumns })}
-                  onMoveColumn={(id, direction) => dispatch({ type: 'REORDER_COLUMN', id, direction, columns: effectiveColumns })}
-                  onMoveColumnTo={(id, targetId) => dispatch({ type: 'MOVE_COLUMN_TO', id, targetId, columns: effectiveColumns })}
-                  selectedRow={selectedRow}
-                  wrapLines={wrapLines}
-                  compareSelection={compareSelection}
-                  onToggleCompare={onToggleCompare}
-                  onAddFilter={onAddFilter}
-                  onDropField={onDropField}
-                />
-                <PaginationBar
-                  page={currentPage}
-                  pageSize={pageSize}
-                  pageSizeOptions={PAGE_SIZE_OPTIONS}
-                  totalLoaded={rows.length}
-                  hasMore={hasMore}
-                  fetchingMore={fetchingMore}
-                  onPageChange={onPageChange}
-                  onPageSizeChange={onPageSizeChange}
-                />
+                    columns={effectiveColumns}
+                    sort={queryState.sort}
+                    onRowClick={(row) => {
+                      if (selectedRow === row) {
+                        setSelectedRow(null);
+                        setDetailExpanded(false);
+                      } else {
+                        setSelectedRow(row);
+                      }
+                    }}
+                    onSort={(col, dir) => dispatch({ type: 'SET_SORT', col, dir })}
+                    onResizeColumn={(id, width) => dispatch({ type: 'SET_COLUMN_WIDTH', id, width, columns: effectiveColumns })}
+                    onRemoveColumn={(col) => dispatch({ type: 'REMOVE_COLUMN', id: col.id, columns: effectiveColumns })}
+                    onAddDocument={() => dispatch({ type: 'ADD_COLUMN', col: DOCUMENT_COLUMN, columns: effectiveColumns })}
+                    onMoveColumn={(id, direction) => dispatch({ type: 'REORDER_COLUMN', id, direction, columns: effectiveColumns })}
+                    onMoveColumnTo={(id, targetId) => dispatch({ type: 'MOVE_COLUMN_TO', id, targetId, columns: effectiveColumns })}
+                    selectedRow={selectedRow}
+                    display={gridDisplay}
+                    onPageStep={onPageStep}
+                    compareSelection={compareSelection}
+                    onToggleCompare={onToggleCompare}
+                    highlighterFor={highlighterFor}
+                    onAddFilter={onAddFilter}
+                    timeFilterable={!isConvertedTimestamp(config)}
+                    onDropField={onDropField}
+                  />
+                  {!invalidQuery && (
+                  <PaginationBar
+                    page={currentPage}
+                    pageSize={pageSize}
+                    pageSizeOptions={PAGE_SIZE_OPTIONS}
+                    totalLoaded={rows.length}
+                    total={totalDocs}
+                    onLoadAll={
+                      totalDocs !== undefined && totalDocs <= LOAD_ALL_MAX && hasMore && !queryState.useRawSql
+                        ? onLoadAll
+                        : undefined
+                    }
+                    hasMore={hasMore}
+                    fetchingMore={fetchingMore}
+                    onPageChange={onPageChange}
+                    onPageSizeChange={onPageSizeChange}
+                  />
+                  )}
+                  </>
+                )}
               </div>
               {selectedRow && (
                 <>
-                  <div {...detailHandleProps} className={cx(detailHandleProps.className, styles.splitterHandle)} />
-                  <div
-                    {...detailPaneProps}
-                    style={detailExpanded ? { ...detailPaneProps.style, flexGrow: 1, flexBasis: '88%' } : detailPaneProps.style}
-                    className={cx(detailPaneProps.className, styles.detailPane)}
-                  >
+                  <div className={cx(styles.detailPane, detailExpanded && styles.detailPaneExpanded)}>
                     <LogDetailDrawer
                       row={selectedRow}
                       detailRow={detailRow}
@@ -1527,13 +2168,22 @@ export function LogsExplorer() {
                       onAddFilter={onAddFilter}
                       onToggleColumn={onToggleColumn}
                       getTraceHref={config.columns.traceId ? getTraceHref : undefined}
-                      onPrev={selectedIndex > 0 ? () => setSelectedRow(pageRows[selectedIndex - 1]) : undefined}
-                      onNext={
-                        selectedIndex >= 0 && selectedIndex < pageRows.length - 1
-                          ? () => setSelectedRow(pageRows[selectedIndex + 1])
+                      apmSlot={<LogApmLinks row={detailRow ?? selectedRow} config={{ ...config, id: activeView?.id }} />}
+                      onPrev={docNav.prev !== null ? () => goToDoc(docNav.prev!) : undefined}
+                      onNext={docNav.next !== null ? () => goToDoc(docNav.next!) : undefined}
+                      onFirst={docNav.first !== null ? () => goToDoc(docNav.first!) : undefined}
+                      onLast={docNav.last !== null ? () => goToDoc(docNav.last!) : undefined}
+                      navLabel={docNav.label}
+                      onViewSurrounding={
+                        !queryState.useRawSql && config.columns.timestamp && selectedRow
+                          ? () => onViewSurrounding(selectedRow)
                           : undefined
                       }
-                      navLabel={selectedIndex >= 0 ? `${selectedIndex + 1} of ${pageRows.length}` : undefined}
+                      onViewSingleDocument={
+                        !queryState.useRawSql && config.columns.timestamp && selectedRow
+                          ? () => onViewSingleDocument(selectedRow)
+                          : undefined
+                      }
                     />
                   </div>
                 </>
@@ -1560,12 +2210,23 @@ export function LogsExplorer() {
           queryState={{ ...queryState, columns: effectiveColumns }}
           breakdown={breakdown}
           caps={caps}
+          timeRange={timeRange}
+          totalDocs={totalDocs}
         />
       </div>
       </PluginPage>
     </FieldsContext.Provider>
   );
 }
+
+const overlayPane = (theme: GrafanaTheme2) => `
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 5;
+  box-shadow: ${theme.shadows.z3};
+`;
 
 const getStyles = (theme: GrafanaTheme2) => ({
   container: css`
@@ -1579,25 +2240,19 @@ const getStyles = (theme: GrafanaTheme2) => ({
     gap: ${theme.spacing(1)};
     background: ${theme.colors.background.canvas};
   `,
-  header: css`
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: ${theme.spacing(1)};
-    row-gap: ${theme.spacing(0.5)};
-  `,
   headerSpacer: css`
     flex: 1;
-  `,
-  headerSearchWrap: css`
-    flex: 1 1 260px;
-    min-width: 200px;
   `,
   headerTimeGroup: css`
     display: flex;
     align-items: center;
     gap: ${theme.spacing(1)};
     flex-shrink: 0;
+  `,
+  // Alert grows by default, which would take half of this full-height column.
+  notice: css`
+    flex: 0 0 auto;
+    margin-bottom: 0;
   `,
   pills: css`
     min-height: 0;
@@ -1619,9 +2274,10 @@ const getStyles = (theme: GrafanaTheme2) => ({
   sidebarPane: css`
     /* useSplitter sets an inline min-width: min-content on this pane, which floors it at
      * whatever its widest child (e.g. a long field name) needs — effectively locking the drag
-     * handle in place well before the panel looks "small". Override with !important so dragging
-     * can actually shrink it down close to the collapsed rail. */
-    min-width: 60px !important;
+     * handle in place well before the panel looks "small". Override with !important; the floor
+     * is a usable width, so a wide grid (many columns) can never squeeze the field list into
+     * one-letter names (PARITY-GRID) — the grid scrolls sideways instead. */
+    min-width: ${SIDEBAR_MIN_WIDTH}px !important;
     overflow: hidden;
   `,
   splitterHandle: css`
@@ -1630,7 +2286,9 @@ const getStyles = (theme: GrafanaTheme2) => ({
   results: css`
     flex: 1;
     min-height: 0;
-    min-width: 0;
+    /* !important beats useSplitter's inline min-width: min-content, which let the grid's natural
+     * width (every column) push the sidebar to its minimum and clip the grid on the right. */
+    min-width: 0 !important;
     position: relative;
     display: flex;
     flex-direction: column;
@@ -1649,28 +2307,42 @@ const getStyles = (theme: GrafanaTheme2) => ({
     width: 100%;
     min-height: 0;
     display: flex;
+    position: relative;
   `,
   tablePane: css`
     flex: 1;
-    min-width: 0;
+    min-width: 0 !important;
     display: flex;
     flex-direction: column;
     gap: ${theme.spacing(1)};
+    transition: opacity 120ms ease-out;
+    /* Re-run over existing rows: keep them mounted and just dim slightly (progress bar is above).
+       The dim starts only after a delay, so a fast re-run does not pulse the whole pane. */
+    &[data-refreshing='true'] {
+      opacity: 0.7;
+      transition: opacity 150ms ease-in 400ms;
+    }
   `,
+  // The document panel pushes the histogram and the grid aside (Kibana's flyout on a wide page);
+  // the grid scrolls sideways. On a narrow page there is no room for both: it goes over them.
   detailPane: css`
-    /* Same min-content override as sidebarPane — otherwise the panel's own content floors how
-     * far it can be dragged. */
-    min-width: 60px !important;
+    position: relative;
+    flex: 0 0 auto;
+    width: 45%;
+    margin-left: ${theme.spacing(1)};
+    min-width: ${DETAIL_MIN_WIDTH}px;
+    max-width: 100%;
     overflow: hidden;
+    background: ${theme.colors.background.primary};
+    border-left: 1px solid ${theme.colors.border.medium};
+    @media (max-width: ${DETAIL_PUSH_MIN_PAGE}px) {
+      ${overlayPane(theme)}
+    }
   `,
-  wrapToggleLabel: css`
-    display: flex;
-    align-items: center;
-    gap: ${theme.spacing(0.75)};
-    font-size: ${theme.typography.body.fontSize};
-    color: ${theme.colors.text.secondary};
-    cursor: pointer;
-    white-space: nowrap;
+  // Expanded, the panel takes most of the page: over the grid instead of squeezing it to a sliver.
+  detailPaneExpanded: css`
+    ${overlayPane(theme)}
+    width: 88%;
   `,
   sidebarRail: css`
     width: 28px;
@@ -1686,7 +2358,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
     background: transparent;
     border: none;
     cursor: pointer;
-    padding: 4px;
+    padding: ${theme.spacing(0.5)};
     color: ${theme.colors.text.secondary};
     border-radius: ${theme.shape.radius.default};
     display: flex;
@@ -1696,24 +2368,12 @@ const getStyles = (theme: GrafanaTheme2) => ({
       background: ${theme.colors.action.hover};
     }
   `,
-  loadingOverlay: css`
-    position: absolute;
-    inset: 0;
-    z-index: 10;
-    background: ${theme.colors.background.canvas}CC;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: ${theme.shape.radius.default};
-  `,
-  loadingContent: css`
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: ${theme.spacing(1.5)};
-  `,
-  loadingText: css`
-    font-size: ${theme.typography.body.fontSize};
-    color: ${theme.colors.text.secondary};
-  `,
 });
+
+/** URL form of the breakdown: the explicit choice, else a still-unresolved field from the URL. */
+function breakdownToUrl(choice: BreakdownSel | null, pendingFieldId: string | undefined): BreakdownUrl | undefined {
+  if (choice) {
+    return choice.kind === 'field' ? { kind: 'field', fieldId: choice.field.id } : { kind: choice.kind };
+  }
+  return pendingFieldId ? { kind: 'field', fieldId: pendingFieldId } : undefined;
+}

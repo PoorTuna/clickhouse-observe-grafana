@@ -1,8 +1,10 @@
-import React, { useContext, useEffect, useRef, useState } from 'react';
+import React, { useContext, useEffect, useId, useRef, useState } from 'react';
+import { isBreakdownField } from '../../sql/fieldModel';
 import { css } from '@emotion/css';
 import { GrafanaTheme2 } from '@grafana/data';
 import { Icon, useStyles2 } from '@grafana/ui';
 import { BreakdownSel } from '../../types';
+import { DialogHint } from '../a11y/dialog';
 import { useFields } from '../FieldsContext';
 import { SourceConfigContext } from '../App/App';
 import { getToolbarButtonStyles } from './_toolbarButton';
@@ -14,20 +16,21 @@ interface Props {
   hasSeverity: boolean;
 }
 
-function triggerLabel(sel: BreakdownSel): string {
+/** Trigger text (DISC-CHART-02): `No breakdown` until one is chosen, then `Breakdown by <field>`. */
+export function triggerLabel(sel: BreakdownSel): string {
   if (sel.kind === 'none') {
     return 'No breakdown';
   }
   if (sel.kind === 'severity') {
-    return 'Severity';
+    return 'Breakdown by Severity';
   }
-  return sel.field.displayName;
+  return `Breakdown by ${sel.field.displayName}`;
 }
 
 export function BreakdownPicker({ value, onChange, hasSeverity }: Props) {
   const styles = useStyles2(getStyles);
   const toolbarStyles = useStyles2(getToolbarButtonStyles);
-  const { fields, loading } = useFields();
+  const { fields, loading, complete } = useFields();
   const config = useContext(SourceConfigContext);
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -43,12 +46,15 @@ export function BreakdownPicker({ value, onChange, hasSeverity }: Props) {
 
   // If fields have loaded and severity doesn't exist but is currently selected, fall back.
   useEffect(() => {
-    if (!loading && !severityExists && value.kind === 'severity') {
+    // Waits for the complete list: severity can be a JSON path that is not listed yet.
+    if (!loading && complete !== false && !severityExists && value.kind === 'severity') {
       onChange({ kind: 'none' });
     }
-  }, [loading, severityExists, value.kind, onChange]);
+  }, [loading, complete, severityExists, value.kind, onChange]);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const hintId = useId();
 
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
@@ -57,16 +63,28 @@ export function BreakdownPicker({ value, onChange, hasSeverity }: Props) {
         setSearch('');
       }
     }
+    function handleKey(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        setSearch('');
+        triggerRef.current?.focus();
+      }
+    }
     if (open) {
       document.addEventListener('mousedown', handleClickOutside);
+      document.addEventListener('keydown', handleKey);
       setTimeout(() => inputRef.current?.focus(), 0);
     }
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
   }, [open]);
 
-  const visibleFields = fields.filter((f) =>
-    f.displayName.toLowerCase().includes(search.toLowerCase()) ||
-    f.name.toLowerCase().includes(search.toLowerCase())
+  const visibleFields = fields.filter(
+    (f) =>
+      isBreakdownField(f) &&
+      (f.displayName.toLowerCase().includes(search.toLowerCase()) || f.name.toLowerCase().includes(search.toLowerCase()))
   );
 
   function select(sel: BreakdownSel) {
@@ -79,18 +97,28 @@ export function BreakdownPicker({ value, onChange, hasSeverity }: Props) {
 
   return (
     <div className={toolbarStyles.wrapper} ref={wrapperRef}>
-      <button className={toolbarStyles.trigger} onClick={() => setOpen((v) => !v)}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={toolbarStyles.trigger}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title={triggerLabel(value)}
+        onClick={() => setOpen((v) => !v)}
+      >
         <span className={styles.triggerLabel}>{triggerLabel(value)}</span>
         <Icon name={open ? 'angle-up' : 'angle-down'} size="md" />
       </button>
 
       {open && (
-        <div className={styles.dropdown}>
+        <div className={styles.dropdown} role="dialog" aria-label="Breakdown field" aria-describedby={hintId}>
+          <DialogHint id={hintId} />
           <div className={styles.searchRow}>
             <input
               ref={inputRef}
               className={styles.searchInput}
               placeholder="Search fields…"
+              aria-label="Search breakdown fields"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -99,6 +127,8 @@ export function BreakdownPicker({ value, onChange, hasSeverity }: Props) {
           <div className={styles.list}>
             {/* No breakdown */}
             <button
+              type="button"
+              aria-current={value.kind === 'none' ? 'true' : undefined}
               className={`${styles.item} ${value.kind === 'none' ? styles.itemActive : ''}`}
               onClick={() => select({ kind: 'none' })}
             >
@@ -111,6 +141,8 @@ export function BreakdownPicker({ value, onChange, hasSeverity }: Props) {
             {/* Severity — only when the mapped column actually exists in the real schema */}
             {severityExists && (
               <button
+                type="button"
+                aria-current={value.kind === 'severity' ? 'true' : undefined}
                 className={`${styles.item} ${value.kind === 'severity' ? styles.itemActive : ''}`}
                 onClick={() => select({ kind: 'severity' })}
               >
@@ -126,6 +158,10 @@ export function BreakdownPicker({ value, onChange, hasSeverity }: Props) {
               <div className={styles.hint}>Loading fields…</div>
             )}
 
+            {!loading && complete === false && (
+              <div className={styles.hint} data-testid="fields-loading-more">Loading more fields…</div>
+            )}
+
             {!loading && visibleFields.length === 0 && search && (
               <div className={styles.hint}>No fields match &quot;{search}&quot;</div>
             )}
@@ -135,6 +171,8 @@ export function BreakdownPicker({ value, onChange, hasSeverity }: Props) {
               return (
                 <button
                   key={field.id}
+                  type="button"
+                  aria-current={active ? 'true' : undefined}
                   className={`${styles.item} ${active ? styles.itemActive : ''}`}
                   onClick={() => select({ kind: 'field', field })}
                 >
@@ -160,7 +198,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    max-width: 160px;
+    max-width: 220px;
   `,
   dropdown: css`
     position: absolute;

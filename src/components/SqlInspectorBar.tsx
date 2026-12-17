@@ -11,16 +11,21 @@ import { GrafanaTheme2, TimeRange } from '@grafana/data';
 import { Button, ClipboardButton, Icon, useStyles2 } from '@grafana/ui';
 import { LogsQueryState, SavedSearch } from '../types';
 import { SavedSearchMenu } from './SavedSearches/SavedSearchMenu';
+import { SessionActions, SessionActionsProps } from './SessionActions/SessionActions';
 import { useDiagnostics } from '../diag/DiagContext';
 import { formatDurationMs } from '../diag/formatDuration';
 import { computeWarnings } from '../diag/warnings';
+import { expandTimeMacros } from '../sql/expandMacros';
+import { executedQueries } from '../diag/executedQueries';
 
 interface SqlInspectorBarProps {
   queryState: LogsQueryState;
   timeRange: TimeRange;
   activeViewId?: string;
   onLoadSaved: (search: SavedSearch, newTimeRange?: TimeRange) => void;
-  canAddToDashboard: boolean;
+  onSavedSearchSaved?: (search: SavedSearch) => void;
+  /** Why Add to dashboard is disabled (the user can save nowhere); undefined = enabled. */
+  addToDashboardBlocked?: string;
   onOpenAddToDashboard: () => void;
 
   onToggleRawSql: () => void;
@@ -31,13 +36,16 @@ interface SqlInspectorBarProps {
   onRawSqlDraftChange: (sql: string) => void;
   onRunRawSql: () => void;
 
-  /** Builder-generated SQL — always current, used both for the "Inspect SQL" preview/copy and as
-   *  the caller's seed value when switching into raw-SQL mode. */
+  /** Builder-generated SQL in its macro form: what "Inspect SQL" shows (with the time filled in)
+   *  until a query has run. Otherwise it shows the queries as they were executed. */
   builderSql: string;
 
   /** Opens the diagnostics drawer (see components/Diagnostics/DiagnosticsDrawer.tsx) — additive to
    *  "Inspect SQL" above, not a replacement: that toggle stays exactly as it is. */
   onOpenDiagnostics: () => void;
+
+  /** Share / ⋮ overflow (DISC-SESSION-01); omitted = not rendered. */
+  session?: Omit<SessionActionsProps, 'onOpenDiagnostics'>;
 }
 
 export function SqlInspectorBar({
@@ -45,7 +53,8 @@ export function SqlInspectorBar({
   timeRange,
   activeViewId,
   onLoadSaved,
-  canAddToDashboard,
+  onSavedSearchSaved,
+  addToDashboardBlocked,
   onOpenAddToDashboard,
   onToggleRawSql,
   showSqlInspect,
@@ -55,9 +64,11 @@ export function SqlInspectorBar({
   onRunRawSql,
   builderSql,
   onOpenDiagnostics,
+  session,
 }: SqlInspectorBarProps) {
   const styles = useStyles2(getStyles);
   const { roots } = useDiagnostics();
+  const executed = showSqlInspect ? executedQueries(roots) : [];
   // Most recently *ended* root — a still-running one is deliberately skipped here so the button's
   // duration doesn't flicker mid-query; the live number belongs in the drawer's waterfall, not the
   // toolbar. Muted secondary text, not a badge: a duration isn't something requiring action.
@@ -89,7 +100,7 @@ export function SqlInspectorBar({
           <button
             className={styles.sqlToggle}
             onClick={onToggleShowSqlInspect}
-            title="Inspect the SQL query that will be sent to ClickHouse"
+            title="The SQL exactly as it was run on ClickHouse"
           >
             <Icon name={showSqlInspect ? 'angle-down' : 'angle-right'} size="xs" />
             {showSqlInspect ? 'Hide SQL' : 'Inspect SQL'}
@@ -113,6 +124,7 @@ export function SqlInspectorBar({
             queryState={queryState}
             timeRange={timeRange}
             onLoad={onLoadSaved}
+            onSaved={onSavedSearchSaved}
             activeDataViewId={activeViewId}
           />
           <Button
@@ -120,17 +132,19 @@ export function SqlInspectorBar({
             size="sm"
             icon="apps"
             onClick={onOpenAddToDashboard}
-            disabled={!canAddToDashboard}
-            tooltip={canAddToDashboard ? 'Add to dashboard' : 'You do not have permission to create dashboards'}
+            disabled={Boolean(addToDashboardBlocked)}
+            tooltip={addToDashboardBlocked ?? 'Add to dashboard'}
           >
             Add to dashboard
           </Button>
+          {session && <SessionActions {...session} onOpenDiagnostics={onOpenDiagnostics} />}
         </div>
       </div>
       {queryState.useRawSql && (
         <>
           <textarea
             className={styles.sqlEditor}
+            aria-label="SQL query"
             value={rawSqlDraft}
             onChange={(e) => onRawSqlDraftChange(e.target.value)}
             onKeyDown={(e) => {
@@ -149,18 +163,32 @@ export function SqlInspectorBar({
           </div>
         </>
       )}
-      {showSqlInspect && !queryState.useRawSql && (
-        <div className={styles.sqlInspect}>
-          <pre className={styles.sqlInspectPre}>{builderSql}</pre>
-          <ClipboardButton
-            className={styles.sqlCopyBtn}
-            size="sm"
-            variant="secondary"
-            icon="clipboard-alt"
-            getText={() => builderSql}
-          >
-            Copy
-          </ClipboardButton>
+      {showSqlInspect && (
+        <div className={styles.sqlInspectList}>
+          {(executed.length > 0
+            ? executed
+            : queryState.useRawSql
+              ? []
+              : [{ id: 'preview', label: 'Documents (not run yet)', sql: expandTimeMacros(builderSql, timeRange) }]
+          ).map((q) => (
+            <div key={q.id} className={styles.sqlInspect} role="group" aria-label={`Executed SQL: ${q.label}`}>
+              <div className={styles.sqlInspectMain}>
+                <div className={styles.sqlInspectLabel}>{q.label}</div>
+                <pre className={styles.sqlInspectPre}>{q.sql}</pre>
+              </div>
+              <div className={styles.sqlCopyGroup}>
+                <ClipboardButton
+                  className={styles.sqlCopyBtn}
+                  size="sm"
+                  variant="secondary"
+                  icon="clipboard-alt"
+                  getText={() => q.sql}
+                >
+                  Copy
+                </ClipboardButton>
+              </div>
+            </div>
+          ))}
         </div>
       )}
     </div>
@@ -168,6 +196,22 @@ export function SqlInspectorBar({
 }
 
 const getStyles = (theme: GrafanaTheme2) => ({
+  sqlInspectList: css`
+    display: flex;
+    flex-direction: column;
+    gap: ${theme.spacing(0.5)};
+    max-height: 40vh;
+    overflow: auto;
+    flex-shrink: 0;
+  `,
+  sqlInspectMain: css`
+    flex: 1;
+    min-width: 0;
+  `,
+  sqlInspectLabel: css`
+    font-size: ${theme.typography.bodySmall.fontSize};
+    color: ${theme.colors.text.secondary};
+  `,
   sqlRow: css`
     display: flex;
     flex-direction: column;
@@ -227,10 +271,14 @@ const getStyles = (theme: GrafanaTheme2) => ({
     word-break: break-all;
     padding-right: ${theme.spacing(7)};
   `,
-  sqlCopyBtn: css`
+  sqlCopyGroup: css`
     position: absolute;
     top: ${theme.spacing(1)};
     right: ${theme.spacing(1)};
+    display: flex;
+    gap: ${theme.spacing(0.5)};
+  `,
+  sqlCopyBtn: css`
     background: ${theme.colors.background.primary};
     border: 1px solid ${theme.colors.border.medium};
     border-radius: ${theme.shape.radius.default};

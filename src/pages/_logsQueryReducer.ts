@@ -5,10 +5,14 @@
  * (internal/supporting module, not an entry point).
  */
 import { FilterPill, LogsQueryState, SelectedColumn } from '../types';
+import { addFilterPill } from '../sql/filters';
+import { clampColumnWidth, isDocumentColumn } from '../data/columns';
 
 export type LogsQueryAction =
   | { type: 'SET_SEARCH'; value: string }
   | { type: 'SET_FILTERS'; filters: FilterPill[] }
+  /** Add one pill (dedupes an identical condition) — lets callers stay stable across renders. */
+  | { type: 'ADD_FILTER'; pill: FilterPill }
   | { type: 'TOGGLE_RAW_SQL' }
   | { type: 'SET_RAW_SQL'; sql: string }
   // `columns` on every one of these is the caller's current *displayed* list (effectiveColumns),
@@ -22,7 +26,10 @@ export type LogsQueryAction =
   | { type: 'REMOVE_COLUMN'; id: string; columns: SelectedColumn[] }
   | { type: 'REORDER_COLUMN'; id: string; direction: 'left' | 'right'; columns: SelectedColumn[] }
   | { type: 'MOVE_COLUMN_TO'; id: string; targetId: string; columns: SelectedColumn[] }
-  | { type: 'SET_SORT'; col: string }
+  /** No `dir`: a header click — toggles desc → asc. With `dir`: the header menu's explicit choice. */
+  | { type: 'SET_SORT'; col: string; dir?: 'asc' | 'desc' }
+  /** Header resize (PARITY-GRID); `width` undefined resets the column to automatic. */
+  | { type: 'SET_COLUMN_WIDTH'; id: string; width?: number; columns: SelectedColumn[] }
   | { type: 'LOAD_SAVED'; state: Partial<LogsQueryState> };
 
 export function logsQueryReducer(state: LogsQueryState, action: LogsQueryAction): LogsQueryState {
@@ -31,16 +38,26 @@ export function logsQueryReducer(state: LogsQueryState, action: LogsQueryAction)
       return { ...state, search: action.value };
     case 'SET_FILTERS':
       return { ...state, filters: action.filters };
+    case 'ADD_FILTER':
+      return { ...state, filters: addFilterPill(state.filters, action.pill) };
     case 'TOGGLE_RAW_SQL':
       return { ...state, useRawSql: !state.useRawSql };
     case 'SET_RAW_SQL':
       return { ...state, rawSql: action.sql };
     case 'ADD_COLUMN': {
-      if (action.columns.some((c) => c.id === action.col.id)) {
+      // Same id, or the same expression already shown under another column (e.g. the Body field
+      // while the core Message column shows Body) — never a duplicate column. The core time
+      // column is exempt: a converted time field (#16d) shows a converted value, not the raw one.
+      if (action.columns.some((c) => c.id === action.col.id || (c.sqlExpr === action.col.sqlExpr && c.type !== 'time'))) {
         return state;
       }
       const targetIdx = action.targetId ? action.columns.findIndex((c) => c.id === action.targetId) : -1;
       if (targetIdx === -1) {
+        // New fields go before a trailing Document column, which stays last (the default layout).
+        const last = action.columns[action.columns.length - 1];
+        if (last && isDocumentColumn(last) && !isDocumentColumn(action.col)) {
+          return { ...state, columns: [...action.columns.slice(0, -1), action.col, last] };
+        }
         return { ...state, columns: [...action.columns, action.col] };
       }
       const next = [...action.columns];
@@ -88,8 +105,19 @@ export function logsQueryReducer(state: LogsQueryState, action: LogsQueryAction)
     case 'SET_SORT': {
       const current = state.sort;
       const dir: 'asc' | 'desc' =
-        current?.col === action.col && current.dir === 'desc' ? 'asc' : 'desc';
+        action.dir ?? (current?.col === action.col && current.dir === 'desc' ? 'asc' : 'desc');
       return { ...state, sort: { col: action.col, dir } };
+    }
+    case 'SET_COLUMN_WIDTH': {
+      const idx = action.columns.findIndex((c) => c.id === action.id);
+      if (idx === -1) {
+        return state;
+      }
+      const width = clampColumnWidth(action.width);
+      const next = [...action.columns];
+      const { width: _old, ...rest } = next[idx];
+      next[idx] = width === undefined ? rest : { ...rest, width };
+      return { ...state, columns: next };
     }
     case 'LOAD_SAVED':
       return { ...state, ...action.state };

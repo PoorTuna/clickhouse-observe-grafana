@@ -20,17 +20,33 @@
       "large": "img/logo.svg"
     },
     "screenshots": [],
-    "version": "0.10.0",
+    "version": "0.89.0",
     "updated": "%TODAY%"
   },
   "includes": [
     {
       "type": "page",
-      "name": "Logs",
+      "name": "Discover",
       "path": "/a/poortuna-clickhouse-observe-app/logs",
       "addToNav": true,
       "defaultNav": false,
       "icon": "document-info"
+    },
+    {
+      "type": "page",
+      "name": "Visualize",
+      "path": "/a/poortuna-clickhouse-observe-app/visualize",
+      "addToNav": true,
+      "defaultNav": false,
+      "icon": "chart-line"
+    },
+    {
+      "type": "page",
+      "name": "APM",
+      "path": "/a/poortuna-clickhouse-observe-app/apm",
+      "addToNav": true,
+      "defaultNav": false,
+      "icon": "gf-traces"
     },
     {
       "type": "page",
@@ -57,6 +73,21 @@
         "title": "View logs in ClickHouse Observe",
         "description": "Open this trace's logs in the ClickHouse Observe log explorer",
         "targets": ["grafana/traceview/header/actions"]
+      },
+      {
+        "title": "Edit in Visualize",
+        "description": "Open this panel in ClickHouse Observe Visualize to keep editing it",
+        "targets": ["grafana/dashboard/panel/menu"]
+      },
+      {
+        "title": "Open in Discover",
+        "description": "Open this panel in ClickHouse Observe Discover with its search, filters and columns",
+        "targets": ["grafana/dashboard/panel/menu"]
+      },
+      {
+        "title": "Edit panel in Visualize",
+        "description": "Open a panel of this dashboard in ClickHouse Observe Visualize (works in edit mode)",
+        "targets": ["grafana/commandpalette/action"]
       }
     ]
   }

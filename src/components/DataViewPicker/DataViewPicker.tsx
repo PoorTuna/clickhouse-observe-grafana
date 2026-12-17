@@ -25,10 +25,19 @@ export function DataViewPicker() {
         setOpen(false);
       }
     }
+    function handleEscape(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setOpen(false);
+      }
+    }
     if (open) {
       document.addEventListener('mousedown', handleClickOutside);
+      document.addEventListener('keydown', handleEscape);
     }
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEscape);
+    };
   }, [open]);
 
   const filteredViews = useMemo(() => {
@@ -50,7 +59,11 @@ export function DataViewPicker() {
   return (
     <>
       <div className={styles.wrapper} ref={menuRef}>
-        <button className={styles.trigger} onClick={() => setOpen((v) => !v)} title="Switch data view">
+        <button
+          className={styles.trigger}
+          onClick={() => setOpen((v) => !v)}
+          title={activeView ? `Switch data view (${activeView.database}.${activeView.logsTable})` : 'Switch data view'}
+        >
           <span className={styles.triggerPrefix}>Data view</span>
           <span className={styles.triggerDivider} />
           <Icon name="layers-alt" size="sm" />
@@ -65,6 +78,7 @@ export function DataViewPicker() {
                 autoFocus
                 prefix={<Icon name="search" />}
                 placeholder="Search data views"
+                aria-label="Search data views"
                 value={search}
                 onChange={(e) => setSearch(e.currentTarget.value)}
               />

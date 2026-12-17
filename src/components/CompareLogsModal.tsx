@@ -9,7 +9,9 @@ import { GrafanaTheme2 } from '@grafana/data';
 import { Modal, useStyles2 } from '@grafana/ui';
 import { LogRow, SourceConfig } from '../types';
 import { formatTimestamp } from './LogsTable';
+import { useTimeZoneSettings } from '../utils/timeZone';
 import { CORE_ALIAS } from '../sql/queryBuilder';
+import { isRowIdAlias } from '../sql/rowId';
 
 interface CompareLogsModalProps {
   rows: LogRow[];
@@ -35,13 +37,14 @@ function timestampOf(row: LogRow, timestampCol: string | undefined): unknown {
 
 export function CompareLogsModal({ rows, config, onDismiss }: CompareLogsModalProps) {
   const styles = useStyles2(getStyles);
+  useTimeZoneSettings();
   const timestampCol = config.columns.timestamp;
 
   const fieldKeys = useMemo(() => {
     const keys = new Set<string>();
     for (const row of rows) {
       for (const k of Object.keys(row)) {
-        if (k) {
+        if (k && !isRowIdAlias(k)) {
           keys.add(k);
         }
       }

@@ -1,7 +1,10 @@
 import React, { createContext, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { startAutoEnrichment } from '../../diag/autoEnrich';
-import { AppRootProps, getDefaultTimeRange } from '@grafana/data';
+import { AppRootProps, getDefaultTimeRange, PageLayoutType } from '@grafana/data';
+import { PluginPage } from '@grafana/runtime';
 import { LoadingPlaceholder } from '@grafana/ui';
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { prefixRoute } from '../../utils/utils.routing';
 import { useFieldDiscovery } from '../FieldsContext';
 import {
   AiProviderConfig,
@@ -23,9 +26,27 @@ import {
 import { decodeLogsState } from '../../data/urlState';
 import { getRememberedView, rememberView, resolveTraceLanding, TraceLanding } from '../../data/traceViewChoice';
 import { TraceViewPickerModal } from '../TraceViewPickerModal';
+import { loadPruneHint, pruneHintKey, savePruneHint } from '../../data/pruneHints';
+import { useRowIdSupport } from '../../data/rowIdSupport';
+import { cleanDefaultTimeRange, DefaultTimeRangeContext, rememberTimeRange } from '../../utils/defaultTimeRange';
+import { ApmSettings, ApmSettingsContext } from '../../apm/settings';
+import { APM_ROUTE } from '../../apm/constants';
 
+// Visualize is its own chunk: Discover users never pay for it.
+const LensPage = React.lazy(() => import('../../pages/LensTabsHost').then((m) => ({ default: m.LensTabsHost })));
+
+// Surrounding documents (DISC-DOC-02), reached from the detail panel.
+const ContextView = React.lazy(() => import('../../pages/ContextView').then((m) => ({ default: m.ContextView })));
+const SingleDocView = React.lazy(() => import('../../pages/SingleDocView').then((m) => ({ default: m.SingleDocView })));
+
+// APM (docs/spec/apm/): its own chunk, like Visualize.
+/** `/a/<plugin-id>/apm/...` */
+const APM_PATH = new RegExp(`/${APM_ROUTE}(/|$)`);
+const ApmRoutes = React.lazy(() => import('../../apm/pages/ApmRoutes').then((m) => ({ default: m.ApmRoutes })));
+
+// Discover with its session tabs (DISC-NAV-01) wrapping LogsExplorer.
 const LogsExplorer = React.lazy(() =>
-  import('../../pages/LogsExplorer').then((m) => ({ default: m.LogsExplorer }))
+  import('../../pages/DiscoverTabsHost').then((m) => ({ default: m.DiscoverTabsHost }))
 );
 
 /** Shared context so all pages can access the current SourceConfig (= active DataView). */
@@ -55,12 +76,17 @@ export const DataViewContext = createContext<DataViewContextValue>({
 // Stable fallback so `jsonData` doesn't get a fresh object identity every render when
 // `props.meta.jsonData` is unset — otherwise the useMemo below would never hit its cache.
 const EMPTY_JSON_DATA: AppJsonData = {};
+const EMPTY_APM_SETTINGS: ApmSettings = {};
+
+/** Longest the first page load waits for the table's columns. */
+const PRUNE_WAIT_MS = 2000;
 
 function App(props: AppRootProps<AppJsonData>) {
   const jsonData = props.meta.jsonData ?? EMPTY_JSON_DATA;
 
   // Shared views from jsonData (admin-managed); migrate from legacy sourceConfig if needed.
   const sharedViews = useMemo(() => migrateLegacyConfig(jsonData), [jsonData]);
+  const defaultTime = useMemo(() => cleanDefaultTimeRange(jsonData.defaultTimeRange), [jsonData]);
 
   // Personal views from localStorage (per-browser, per-user).
   const [personalViews, setPersonalViews] = useState<DataView[]>(() => loadPersonalViews());
@@ -74,6 +100,9 @@ function App(props: AppRootProps<AppJsonData>) {
   // does. window.location.search is read here for that reason, not out of router-avoidance alone.
   const [dsUid] = useState<string | undefined>(
     () => decodeLogsState(new URLSearchParams(window.location.search)).dsUid
+  );
+  const [urlViewId] = useState<string | undefined>(
+    () => new URLSearchParams(window.location.search).get('ds') ?? undefined
   );
   // Once a view is picked (automatically, or via the picker modal below) for this dsUid, later
   // manual view switches during this mount refine the remembered preference for it — see
@@ -96,8 +125,15 @@ function App(props: AppRootProps<AppJsonData>) {
     if (traceLanding.status === 'resolved') {
       return traceLanding.viewId;
     }
-    const stored = getActiveViewId();
     const available = [...sharedViews, ...loadPersonalViews()];
+    // A link's `ds` that names a known view wins over the stored/default one: the page would
+    // switch to it right after mount anyway (LogsExplorer / LensPage), and mounting on the
+    // default view first made App discover that view's schema for nothing (PERF-METADATA).
+    const urlView = urlViewId ? available.find((v) => v.id === urlViewId) : undefined;
+    if (urlView) {
+      return urlView.id;
+    }
+    const stored = getActiveViewId();
     if (stored && available.some((v) => v.id === stored)) {
       return stored;
     }
@@ -154,32 +190,71 @@ function App(props: AppRootProps<AppJsonData>) {
 
   // The active view (a DataView) is assignable to SourceConfig — existing consumers unchanged.
   const rawSourceConfig: SourceConfig = activeView ?? DEFAULT_SOURCE_CONFIG;
+  // APM pages discover their own data view (ApmShell): on /apm the active view's metadata lookups are
+  // not theirs, and waiting for them held every APM page back (5-8 s when that datasource is down).
+  const location = useLocation();
+  const onApm = APM_PATH.test(location.pathname);
+  // One time range across the app (Kibana): every page writes its range to the URL; the last one is what
+  // the next page opens on when its own URL carries none (APM -> Discover / Visualize via the nav).
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    rememberTimeRange(params.get('from'), params.get('to'));
+  }, [location.search]);
+  const discoverySource = useMemo(() => (onApm ? { ...rawSourceConfig, datasourceUid: '' } : rawSourceConfig), [onApm, rawSourceConfig]);
 
   // Stable placeholder — Phase A discovery (system.columns) doesn't filter by time, so this only
   // exists to give useFieldDiscovery a TimeRange argument; a fresh object every render would churn
   // its coarse-bucket effect dependency for no reason.
   const [discoveryTimeRange] = useState(() => getDefaultTimeRange());
-  // Runtime fallback so an already-persisted view benefits from index pruning (item 0) without
-  // being re-saved: useFieldDiscovery detects a coarse prune column from system.columns' widened
-  // metadata (see sql/pruneColumn.ts); if this view never explicitly configured
-  // columns.partitionTimestamp ('' = auto-detect), fill in whatever was detected. An explicit
-  // '-' (off) or a literal column name from the persisted view always wins over detection.
-  // Every query-building consumer reads SourceConfig through SourceConfigContext below, so this is
-  // the one place this fallback needs to be applied.
-  const { detectedPartitionTimestamp } = useFieldDiscovery(rawSourceConfig, discoveryTimeRange);
+  // The coarse index-pruning column is inferred (useFieldDiscovery + sql/pruneColumn.ts), not
+  // configured. Until the table's columns are known, what was detected for it last time in this browser
+  // is used (so the first query is pruned and not re-run); never the view's saved name, whose
+  // truncation is unknown then and could drop rows. '-' keeps pruning off. Every query-building consumer reads SourceConfig through
+  // SourceConfigContext below, so this is the one place it needs to be applied.
+  const { detectedPrune, loading: pruneLoading } = useFieldDiscovery(discoverySource, discoveryTimeRange, { columnsOnly: true });
+  const saved = rawSourceConfig.columns.partitionTimestamp;
+  const hintKey = pruneHintKey(rawSourceConfig);
+  const hint = useMemo(() => loadPruneHint(hintKey), [hintKey]);
+  useEffect(() => {
+    if (detectedPrune !== undefined) {
+      savePruneHint(hintKey, detectedPrune);
+    }
+  }, [hintKey, detectedPrune]);
+  const prune = saved === '-' ? null : detectedPrune === undefined ? hint : detectedPrune;
+  const pruneColumn = saved === '-' ? saved : (prune?.column ?? '');
+  const pruneWiden = prune?.widenSeconds;
+  // A table's first ever visit waits for that one metadata lookup (briefly) before any page mounts:
+  // a later detection would re-run the first queries. Latched, so a view switch never unmounts a page.
+  const [pruneWaitOver, setPruneWaitOver] = useState(false);
+  const pruneKnown =
+    saved === '-' || prune !== undefined || !pruneLoading || !discoverySource.datasourceUid || !rawSourceConfig.columns.timestamp;
+  // Row-id columns (sql/rowId.ts) for the detail drawer's lookup by id: the list query selects them,
+  // so a first visit waits for this one `system.tables` lookup too (it runs beside the columns one).
+  const rowId = useRowIdSupport(discoverySource);
+  const rowIdKnown = onApm || rowId !== undefined;
+  useEffect(() => {
+    if (pruneWaitOver) {
+      return;
+    }
+    const t = window.setTimeout(() => setPruneWaitOver(true), pruneKnown && rowIdKnown ? 0 : PRUNE_WAIT_MS);
+    return () => window.clearTimeout(t);
+  }, [pruneKnown, rowIdKnown, pruneWaitOver]);
+  const pagesReady = (pruneKnown && rowIdKnown) || pruneWaitOver;
+  const rowIdShard = rowId?.shard;
+  const rowIdBlock = rowId?.block;
   const sourceConfig: SourceConfig = useMemo(() => {
-    if (rawSourceConfig.columns.partitionTimestamp) {
-      // Already explicit (a real column name, or '-' for off) — never overridden by detection.
-      return rawSourceConfig;
-    }
-    if (!detectedPartitionTimestamp) {
-      return rawSourceConfig;
-    }
-    return {
-      ...rawSourceConfig,
-      columns: { ...rawSourceConfig.columns, partitionTimestamp: detectedPartitionTimestamp },
-    };
-  }, [rawSourceConfig, detectedPartitionTimestamp]);
+    const withRowId: SourceConfig =
+      rowIdShard === undefined || rowIdBlock === undefined
+        ? rawSourceConfig
+        : { ...rawSourceConfig, rowId: { shard: rowIdShard, block: rowIdBlock } };
+    return pruneColumn === rawSourceConfig.columns.partitionTimestamp && pruneWiden === undefined
+      ? withRowId
+      : {
+          ...withRowId,
+          pruneWidenSeconds: pruneWiden,
+          columns: { ...rawSourceConfig.columns, partitionTimestamp: pruneColumn },
+        };
+  }, [rawSourceConfig, pruneColumn, pruneWiden, rowIdShard, rowIdBlock]);
 
   // Diagnostics' server-side enrichment tier (see diag/autoEnrich.ts) is wired once here, at the
   // top of the app, rather than inside LogsExplorer — capture must happen regardless of which page
@@ -223,20 +298,64 @@ function App(props: AppRootProps<AppJsonData>) {
     >
       <AiConfigContext.Provider value={jsonData.ai ?? null}>
         <SourceConfigContext.Provider value={sourceConfig}>
+          <DefaultTimeRangeContext.Provider value={defaultTime}>
+          <ApmSettingsContext.Provider value={jsonData.apm ?? EMPTY_APM_SETTINGS}>
           {traceLanding.status === 'choosing' ? (
             <TraceViewPickerModal
               landing={traceLanding}
               onChoose={handleTraceViewChoice}
               onDismiss={handleTraceViewDismiss}
             />
+          ) : !pagesReady ? (
+            <LoadingPlaceholder text="Loading…" />
           ) : (
             <Suspense fallback={<LoadingPlaceholder text="Loading…" />}>
-              <LogsExplorer />
+              <AppRoutes />
             </Suspense>
           )}
+          </ApmSettingsContext.Provider>
+          </DefaultTimeRangeContext.Provider>
         </SourceConfigContext.Provider>
       </AiConfigContext.Provider>
     </DataViewContext.Provider>
+  );
+}
+
+/**
+ * Page routes, relative to the app root (`/a/<plugin-id>/`). Every page shares the providers
+ * above (data views, source config, AI config). Unknown paths fall back to `logs`, keeping the
+ * query string so shared links that predate a page still open with their state.
+ */
+function AppRoutes() {
+  const location = useLocation();
+  return (
+    <Routes>
+      <Route path="logs" element={<LogsExplorer />} />
+      <Route path="context/:viewId/:anchor" element={<ContextView />} />
+      <Route path="doc/:viewId/:anchor" element={<SingleDocView />} />
+      <Route
+        path="visualize"
+        element={
+          <React.Suspense fallback={<LoadingPlaceholder text="Loading Visualize…" />}>
+            {/* PluginPage ties the page to its nav entry, so the side menu always marks Visualize active (as Discover does). */}
+            <PluginPage layout={PageLayoutType.Custom}>
+              <LensPage />
+            </PluginPage>
+          </React.Suspense>
+        }
+      />
+      <Route
+        path="apm/*"
+        element={
+          <React.Suspense fallback={<LoadingPlaceholder text="Loading APM…" />}>
+            <PluginPage layout={PageLayoutType.Custom}>
+              <ApmRoutes />
+            </PluginPage>
+          </React.Suspense>
+        }
+      />
+      <Route path="*" element={<Navigate to={{ pathname: prefixRoute('logs'), search: location.search }} replace />} />
+    </Routes>
   );
 }
 

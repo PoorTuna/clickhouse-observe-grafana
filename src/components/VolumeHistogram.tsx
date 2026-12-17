@@ -1,8 +1,22 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { DialogHint } from './a11y/dialog';
+import { copyToClipboard, valueActions } from '../actions/registry';
 import { css, cx } from '@emotion/css';
-import { dateTime, formattedValueToString, getValueFormat, GrafanaTheme2, TimeRange } from '@grafana/data';
-import { Button, Portal, Spinner, useStyles2 } from '@grafana/ui';
-import { VolumeDataPoint } from '../types';
+import { GrafanaTheme2, TimeRange } from '@grafana/data';
+import { useTimeZoneSettings, zonedDateTime } from '../utils/timeZone';
+import { Button, Icon, IconButton, Portal, useStyles2 } from '@grafana/ui';
+import { FilterPill, VolumeDataPoint } from '../types';
+import { BucketActionsPopover, bucketEnd } from './BucketActionsPopover';
+import {
+  brushRange,
+  isPartialBucket,
+  histogramDomain,
+  domainSpan,
+  pctToTime,
+  barIndexAtTime,
+} from './_histogramInterval';
+import { AxisTick, timeTicks } from './_histogramTicks';
+import { formatAxisNumber } from '../utils/axisNumber';
 import {
   SEVERITY_COLORS,
   SEVERITY_ORDER,
@@ -20,6 +34,10 @@ export {
   calcBucketInterval,
   estimateBucketCount,
   fillEmptyBuckets,
+  isCalendarUnit,
+  isPartialBucket,
+  brushRange,
+  MAX_BUCKETS,
 } from './_histogramInterval';
 
 // ─── Component ───────────────────────────────────────────────────────────────
@@ -30,6 +48,10 @@ const MIN_SEGMENT_PX = 2;
 /** Height (px) reserved below the plot for x-axis tick labels (4px gap + ~20px label band).
  *  `height` prop is the *total* block height; the plotted SVG gets `height - X_AXIS_BAND`. */
 const X_AXIS_BAND = 24;
+
+/** Height of the axis row when some tick has a second line (date / month): two 13px lines plus
+ *  the 4px gap, so the second line never runs into the caption under the chart. */
+const X_AXIS_BAND_TWO_LINES = 32;
 
 /** Clear space (px) above the topmost gridline, so the tallest bar never touches the block's top
  *  edge. */
@@ -62,7 +84,12 @@ interface VolumeHistogramProps {
    *  BreakdownClickPopover below. Reachable in both 'breakdown' and 'severity' colorModes —
    *  severity used to be excluded, which is why the severity breakdown couldn't be filtered from
    *  the chart at all. */
-  onBreakdownFilter?: (value: string, op: '=' | '!=') => void;
+  /** Field the breakdown splits on (filter target for segment/legend actions); omit to disable. */
+  breakdownTarget?: { field: string };
+  onAddFilter?: (pill: FilterPill) => void;
+  /** Week / month / year buckets (calendar widths): bars aren't linear in time, so the axis
+   *  labels bars by index and partial-bucket shading is skipped. */
+  calendarBuckets?: boolean;
 }
 
 interface HoveredBucket {
@@ -77,9 +104,9 @@ interface BreakdownClickPopover {
   clientY: number;
 }
 
-/** Compact large numbers (1,234,567 → "1.23 M") for the y-axis and tooltip. */
-function formatCompact(n: number): string {
-  return formattedValueToString(getValueFormat('short')(n));
+/** Exact counts with thousands separators for the tooltip ("1,920", like Kibana; was "1.92 K"). */
+function formatCount(n: number): string {
+  return n.toLocaleString('en-US');
 }
 
 /** Classic "nice number" rounding (Heckbert) — rounds to 1/2/5 × 10^n so axis ticks read like
@@ -114,17 +141,47 @@ function niceYTicks(max: number, targetTicks = 5): number[] {
   return [...new Set(ticks)];
 }
 
+/** True when `next` is a different window than `prev` (an edge moved by over 10% of the span),
+ *  as opposed to a relative range sliding forward by an auto-refresh. */
+export function isRangeChange(prev: TimeRange, next: TimeRange): boolean {
+  const span = Math.max(1, prev.to.valueOf() - prev.from.valueOf());
+  return (
+    Math.abs(next.from.valueOf() - prev.from.valueOf()) > span * 0.1 ||
+    Math.abs(next.to.valueOf() - prev.to.valueOf()) > span * 0.1
+  );
+}
+
 export function VolumeHistogram({
   data,
-  timeRange,
+  timeRange: liveTimeRange,
   height = 120,
   colorMode,
-  bucketMs,
+  bucketMs: liveBucketMs,
   loading,
   onSelectRange,
-  onBreakdownFilter,
+  breakdownTarget,
+  onAddFilter,
+  calendarBuckets = false,
 }: VolumeHistogramProps) {
   const styles = useStyles2(getStyles);
+  const { timeZone } = useTimeZoneSettings();
+  // The range and bucket width the bars were queried for. The time picker and interval change the
+  // moment a brush / bar click lands, but the bars only follow once the refetch returns; the
+  // chart keeps its old frame (old bars, old domain, old ticks) until then instead of drawing
+  // the old bars against the new range, then switches to the new range in the same render as the data.
+  const frame = useMemo(
+    () => ({ timeRange: liveTimeRange, bucketMs: liveBucketMs }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [data]
+  );
+  // R12-HIST: a refetch for a clearly different range (brush, bar click, picker) must not leave
+  // the old full-scale chart on screen for as long as the query runs (minutes on a huge table):
+  // show the new range's axis at once with no bars (the dim overlay marks it as loading) and
+  // swap the buckets in when they arrive. Same-span refreshes (auto-refresh) keep their bars.
+  const stale = !!loading && isRangeChange(frame.timeRange, liveTimeRange);
+  const { timeRange, bucketMs } = stale ? { timeRange: liveTimeRange, bucketMs: liveBucketMs } : frame;
+  // x-axis domain = exactly the queried range (null for calendar buckets: one slot per bar).
+  const domain = useMemo(() => histogramDomain(timeRange, calendarBuckets), [timeRange, calendarBuckets]);
   const svgRef = useRef<SVGSVGElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   // Legend interaction: click a series to isolate it (hide the rest); ctrl/cmd-
@@ -135,6 +192,41 @@ export function VolumeHistogram({
   // (isolate/toggle): a series can be hovered while others are already hidden.
   const [hoveredLevel, setHoveredLevel] = useState<string | null>(null);
   const [breakdownPopover, setBreakdownPopover] = useState<BreakdownClickPopover | null>(null);
+  const canFilterBreakdown = !!breakdownTarget && !!onAddFilter;
+  // A new breakdown means new series: drop hidden/hovered names and any open legend menu so an
+  // isolate from the previous breakdown can't hide everything (or match a same-named value).
+  const breakdownKey = `${colorMode}|${breakdownTarget?.field ?? ''}`;
+  const [seenBreakdownKey, setSeenBreakdownKey] = useState(breakdownKey);
+  if (seenBreakdownKey !== breakdownKey) {
+    setSeenBreakdownKey(breakdownKey);
+    setHiddenLevels(new Set());
+    setHoveredLevel(null);
+    setBreakdownPopover(null);
+  }
+  /** Filter for / out is offered for real values only — never the synthetic top-N "other" rest. */
+  const isFilterableLevel = (level: string) =>
+    canFilterBreakdown && colorMode !== 'single' && !(colorMode === 'breakdown' && level === 'other');
+  // Portal content sits at the end of the document: move focus into it so a keyboard user who
+  // opened it from the legend ⋮ lands on Filter for, not back at the page start.
+  const popoverRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!breakdownPopover) {
+      return;
+    }
+    // SHARED-A11Y-01: focus goes back to the legend ⋮ (the opener) when the popover closes.
+    const opener = document.activeElement as HTMLElement | null;
+    const raf = requestAnimationFrame(() => popoverRef.current?.querySelector<HTMLButtonElement>('button')?.focus());
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setBreakdownPopover(null);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener('keydown', onKey);
+      if ((!document.activeElement || document.activeElement === document.body) && opener?.isConnected) {
+        opener.focus({ preventScroll: true });
+      }
+    };
+  }, [breakdownPopover]);
+  const popoverHintId = useId();
   // dragStart holds the live drag-anchor value used by the imperative mouse-move math below.
   // isDragging mirrors "is a drag in progress" into state so the render below (hover band
   // visibility) doesn't read a ref during render.
@@ -142,6 +234,9 @@ export function VolumeHistogram({
   const [isDragging, setIsDragging] = useState(false);
   const selectionRef = useRef<SVGRectElement | null>(null);
   const [hovered, setHovered] = useState<HoveredBucket | null>(null);
+  // Right-click pinned tooltip (DISC-CHART-01): which bucket, and where.
+  // Keyed by the bucket's start time, so a data refresh never retargets it to another bucket.
+  const [pinned, setPinned] = useState<{ time: number; clientX: number; clientY: number } | null>(null);
   // Measured after each render so the tooltip can be clamped/flipped away from the right edge —
   // its content-driven width (level names, counts) isn't known until it's actually painted.
   const tooltipRef = useRef<HTMLDivElement | null>(null);
@@ -167,11 +262,12 @@ export function VolumeHistogram({
     return () => ro.disconnect();
   }, []);
 
-  const svgHeight = Math.max(0, height - X_AXIS_BAND);
+  // Plot height leaves room for a two-line axis; a one-line axis just leaves a little more air.
+  const svgHeight = Math.max(0, height - X_AXIS_BAND_TWO_LINES);
   const plotHeight = Math.max(0, svgHeight - TOP_HEADROOM);
 
   const { bars, maxTotal, allLevels, colorMap } = useMemo(() => {
-    if (!data.length) {
+    if (!data.length || stale) {
       return { bars: [], maxTotal: 0, allLevels: [] as string[], colorMap: {} as Record<string, string> };
     }
 
@@ -242,9 +338,22 @@ export function VolumeHistogram({
     }
 
     return { bars, maxTotal, allLevels, colorMap };
-  }, [data, colorMode]);
+  }, [data, colorMode, stale]);
 
   const visibleLevels = useMemo(() => allLevels.filter((l) => !hiddenLevels.has(l)), [allLevels, hiddenLevels]);
+
+  // The right-clicked bucket (looked up by time) and its filterable series. The synthetic "other"
+  // rest-series of a field breakdown isn't a real value, so it's never offered.
+  const pinnedBar = useMemo(() => (pinned ? bars.find((b) => b.time === pinned.time) ?? null : null), [pinned, bars]);
+  const pinnedSeries = useMemo(
+    () =>
+      pinnedBar && canFilterBreakdown && colorMode !== 'single'
+        ? visibleLevels
+            .filter((l) => (pinnedBar.levels[l] ?? 0) > 0 && !(colorMode === 'breakdown' && l === 'other'))
+            .map((l) => ({ name: l, count: pinnedBar.levels[l], color: colorMap[l] ?? OTHER_COLOR }))
+        : [],
+    [pinnedBar, canFilterBreakdown, colorMode, visibleLevels, colorMap]
+  );
 
   // Re-derive the stacked max against only the currently-visible series, so isolating/hiding a
   // series rescales the chart to the remaining data instead of leaving dead headroom.
@@ -284,7 +393,7 @@ export function VolumeHistogram({
   const onLegendClick = (level: string, e: React.MouseEvent) => {
     // Shift-click a legend entry to filter by it — previously the legend only ever isolated/hid
     // series client-side and had no way to add a real filter, unlike clicking a bar segment.
-    if (e.shiftKey && onBreakdownFilter && (colorMode === 'breakdown' || colorMode === 'severity')) {
+    if (e.shiftKey && isFilterableLevel(level)) {
       setBreakdownPopover({ level, clientX: e.clientX, clientY: e.clientY });
       return;
     }
@@ -307,51 +416,39 @@ export function VolumeHistogram({
     });
   };
 
-  // Width-aware x-axis ticks — one label roughly every X_TICK_TARGET_PX, first/last always
-  // included. Computed before the early return below so hook order stays stable across renders.
-  const xTicks = useMemo(() => {
+  // X-axis ticks. Fixed-width buckets make the axis linear in time, so ticks fall on round
+  // times (15 min, 1 h, midnight, …) spaced so labels never collide (timeTicks). Calendar-width
+  // buckets (week/month/year) fall back to labelling every k-th bar by its date.
+  // Computed before the early return below so hook order stays stable across renders.
+  const xTicks = useMemo<AxisTick[]>(() => {
+    if (domain && stale) {
+      return timeTicks(domain.t0, domain.t1, containerWidth, timeZone);
+    }
     if (bars.length === 0) {
       return [];
     }
     const n = bars.length;
+    if (domain) {
+      return timeTicks(domain.t0, domain.t1, containerWidth, timeZone);
+    }
+    if (!calendarBuckets) {
+      return timeTicks(bars[0].time, bars[n - 1].time + bucketMs, containerWidth, timeZone);
+    }
     const approxCount = containerWidth > 0 ? Math.max(2, Math.floor(containerWidth / X_TICK_TARGET_PX)) : 5;
-    const count = Math.min(n, approxCount);
-    // A constant index step (rather than rounding i/(count-1) * (n-1) per-tick) keeps both the
-    // time delta *and* the pixel gap between labels uniform — proportional rounding jitters
-    // between adjacent step sizes whenever (n-1) doesn't divide evenly by (count-1), which reads
-    // as "Jul 16, Aug 15, Oct 14, …" (30 then 60 then 30 days) instead of one consistent cadence.
-    const step = Math.max(1, Math.round(n / count));
-    const idxs: number[] = [];
+    const step = Math.max(1, Math.round(n / Math.min(n, approxCount)));
+    const ticks: AxisTick[] = [];
     for (let i = 0; i < n; i += step) {
-      idxs.push(i);
+      ticks.push({
+        time: bars[i].time,
+        pct: (i / n) * 100,
+        label: zonedDateTime(bars[i].time, timeZone).format('MMM D'),
+        subLabel: i === 0 ? zonedDateTime(bars[i].time, timeZone).format('YYYY') : null,
+        anchor: i === 0 ? 'start' : 'center',
+      });
     }
-    // Always label the last bucket (so the chart's right edge is dated), but only as an *added*
-    // tick when it falls a full step away from the previous one — otherwise replace that last
-    // regular tick instead, so the final two labels don't crowd/overlap each other.
-    const lastRegular = idxs[idxs.length - 1];
-    if (lastRegular !== n - 1) {
-      if (n - 1 - lastRegular < step / 2 && idxs.length > 1) {
-        idxs[idxs.length - 1] = n - 1;
-      } else {
-        idxs.push(n - 1);
-      }
-    }
-    // Day-or-coarser buckets (day/week/month/year interval modes) all land on the same
-    // wall-clock time of day, so "HH:mm" is either constant or meaningless across ticks — show
-    // the date instead. Sub-day buckets show "HH:mm", with the date as a secondary line only on
-    // the first tick, since the individual times already disambiguate.
-    const showDate = bucketMs >= 24 * 3_600_000;
-    return idxs.map((i, tickIdx) => ({
-      time: bars[i].time,
-      idx: i,
-      label: showDate ? dateTime(bars[i].time).format('MMM D') : dateTime(bars[i].time).format('HH:mm'),
-      dateLabel: !showDate && tickIdx === 0 ? dateTime(bars[i].time).format('MMM D, YYYY') : null,
-      // First tick left-anchored, last right-anchored, everything else centered — keeps every
-      // label's text inside the axis's own width instead of the end ticks overflowing into the
-      // y-axis gutter (first) or the legend (last).
-      anchor: tickIdx === 0 ? 'start' : i === n - 1 ? 'end' : 'center',
-    })) as Array<{ time: number; idx: number; label: string; dateLabel: string | null; anchor: 'start' | 'center' | 'end' }>;
-  }, [bars, containerWidth, bucketMs]);
+    return ticks;
+  }, [bars, containerWidth, bucketMs, calendarBuckets, timeZone, domain, stale]);
+  const axisBand = xTicks.some((t) => t.subLabel) ? X_AXIS_BAND_TWO_LINES : X_AXIS_BAND;
 
   // A hovered bucket index is only meaningful against the `bars` array it was computed from.
   // Auto-refresh (or any new data prop) can reflow buckets under an unmoved cursor — the sliding
@@ -378,13 +475,21 @@ export function VolumeHistogram({
     return null;
   }
 
-  function xPctToTime(pct: number): number {
-    if (!bars.length) {
-      return timeRange.from.valueOf();
+  /** Percent span (0-100) bar `i` occupies across the chart: its time span clipped to the domain,
+   *  or one equal slot per bar for calendar buckets. p1 <= p0 means it lies outside the chart. */
+  function slotPct(i: number): { p0: number; p1: number } {
+    if (domain) {
+      return domainSpan(domain, bars[i].time, bars[i].time + bucketMs);
     }
-    const idx = Math.floor((pct / 100) * bars.length);
-    const clamped = Math.max(0, Math.min(bars.length - 1, idx));
-    return bars[clamped].time;
+    return { p0: (i / bars.length) * 100, p1: ((i + 1) / bars.length) * 100 };
+  }
+
+  /** Whether bucket `i` is only partly inside the selected range (shaded, like Kibana). */
+  function isPartialBar(i: number): boolean {
+    if (calendarBuckets) {
+      return false;
+    }
+    return isPartialBucket(bars[i].time, bucketMs, timeRange);
   }
 
   /** Percent across the chart's x-axis for a raw clientX — not tied to a React SVG event, so it
@@ -418,8 +523,17 @@ export function VolumeHistogram({
     }
   }
 
+  /** Bar under an x position (percent of the chart width), clamped to the bars. */
+  function barIndexAtPct(pct: number): number {
+    if (domain) {
+      return barIndexAtTime(bars, pctToTime(domain, pct));
+    }
+    return Math.max(0, Math.min(bars.length - 1, Math.floor((pct / 100) * bars.length)));
+  }
+
   const handleMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (!onSelectRange) {
+    // Ctrl+click is a right-click on macOS (it fires contextmenu too): never start a brush.
+    if (!onSelectRange || e.button !== 0 || e.ctrlKey) {
       return;
     }
     dragStart.current = getSvgXPct(e);
@@ -450,7 +564,7 @@ export function VolumeHistogram({
     const pct = getSvgXPct(e);
 
     if (bars.length > 0) {
-      const idx = Math.max(0, Math.min(bars.length - 1, Math.floor((pct / 100) * bars.length)));
+      const idx = barIndexAtPct(pct);
       setHovered((prev) => {
         if (prev?.index === idx && prev.clientX === e.clientX && prev.clientY === e.clientY) {
           return prev;
@@ -501,27 +615,31 @@ export function VolumeHistogram({
       selectionRef.current.setAttribute('display', 'none');
     }
     if (x2 - x1 < 0.5) {
-      const t = xPctToTime(end);
-      if ((colorMode === 'breakdown' || colorMode === 'severity') && onBreakdownFilter) {
-        const idx = Math.max(0, Math.min(bars.length - 1, Math.floor((end / 100) * bars.length)));
+      const idx = barIndexAtPct(end);
+      if ((colorMode === 'breakdown' || colorMode === 'severity') && canFilterBreakdown) {
         const level = bars[idx] ? pickLevelAtY(bars[idx], clientY) : null;
-        if (level) {
+        if (level && isFilterableLevel(level)) {
           setHovered(null);
           setBreakdownPopover({ level, clientX, clientY });
           return;
         }
       }
-      // Single click off any segment (or non-breakdown mode) — zoom into one bucket instead.
-      const halfBucketMs = bucketMs / 2;
-      onSelectRange(t - halfBucketMs, t + halfBucketMs);
+      // Single click off any segment (or non-breakdown mode): zoom to that bucket, start to end
+      // (the same range as the right-click "Filter by time").
+      const t = bars[idx].time;
+      onSelectRange(t, bucketEnd(t, bucketMs));
     } else {
-      onSelectRange(xPctToTime(x1), xPctToTime(x2));
+      // A drag: the exact dragged times (whole seconds, at least one second wide), not snapped
+      // to buckets; the new range is then re-bucketed like any other (Kibana's brush).
+      const range = brushRange(x1, x2, bars, bucketMs, svgRef.current?.getBoundingClientRect().width ?? 0, domain);
+      if (range) {
+        onSelectRange(range.from, range.to);
+      }
     }
   }
 
   const hasLegend = (colorMode === 'breakdown' || colorMode === 'severity') && allLevels.length > 0;
   const usePxBars = containerWidth > 0;
-  const barPitch = usePxBars ? containerWidth / bars.length : 0;
 
   return (
     <div className={styles.wrapper}>
@@ -530,16 +648,14 @@ export function VolumeHistogram({
       {/* Dim overlay + spinner while a volume refetch is in flight — without this the chart
           silently kept showing the previous (now stale) bars with no loading cue at all. */}
       {loading && (
-        <div className={styles.chartLoadingOverlay}>
-          <Spinner size="md" />
-        </div>
+        <div className={styles.chartLoadingOverlay} data-testid="histogram-refreshing" />
       )}
       {/* SVG bar chart, with a y-axis gutter to its left for scale reference */}
       <div className={styles.chartRow}>
-        <div className={styles.yAxis} style={{ height: svgHeight }}>
+        <div className={styles.yAxis} style={{ height: svgHeight }} data-testid="histogram-y-axis">
           {[...yTicks].reverse().map((tick) => (
             <span key={tick} style={{ top: `${yForValue(tick)}px` }}>
-              {formatCompact(tick)}
+              {formatAxisNumber(tick)}
             </span>
           ))}
         </div>
@@ -551,6 +667,19 @@ export function VolumeHistogram({
           className={`${styles.svg} ${onSelectRange ? styles.svgZoomable : ''}`}
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
+          onContextMenu={(e) => {
+            if (bars.length === 0 || (!onSelectRange && !canFilterBreakdown)) {
+              return;
+            }
+            e.preventDefault();
+            // Cancel any brush a platform started for the same gesture.
+            dragStart.current = null;
+            setIsDragging(false);
+            selectionRef.current?.setAttribute('display', 'none');
+            const bar = bars[barIndexAtPct(getXPctFromClientX(e.clientX))];
+            setHovered(null);
+            setPinned({ time: bar.time, clientX: e.clientX, clientY: e.clientY });
+          }}
           onMouseLeave={() => {
             // Only clear hover state here — an active drag is tracked by the window-level
             // listeners from handleMouseDown regardless of whether the pointer is still over the
@@ -574,9 +703,9 @@ export function VolumeHistogram({
           {/* Light vertical gridlines under each x-axis tick. */}
           {xTicks.map((tick) => (
             <line
-              key={`v-${tick.idx}`}
-              x1={`${(tick.idx / bars.length) * 100}%`}
-              x2={`${(tick.idx / bars.length) * 100}%`}
+              key={`v-${tick.time}`}
+              x1={`${tick.pct}%`}
+              x2={`${tick.pct}%`}
               y1={TOP_HEADROOM}
               y2={baselineY}
               className={styles.gridline}
@@ -589,22 +718,44 @@ export function VolumeHistogram({
           {/* Hover highlight band — sits behind bars, hidden during drag */}
           {hovered !== null && !isDragging && (
             <rect
-              x={`${(hovered.index / bars.length) * 100}%`}
+              x={`${slotPct(hovered.index).p0}%`}
               y={TOP_HEADROOM}
-              width={`${(1 / bars.length) * 100}%`}
+              width={`${slotPct(hovered.index).p1 - slotPct(hovered.index).p0}%`}
               height={plotHeight}
               className={styles.highlightBand}
               style={{ pointerEvents: 'none' }}
             />
           )}
 
+          {/* Partial buckets (only partly inside the time range) get a grey band and faded bars,
+              like Kibana, so a short edge bar isn't read as a real dip in volume. */}
+          {bars.map((d, i) =>
+            isPartialBar(i) && slotPct(i).p1 > slotPct(i).p0 ? (
+              <rect
+                key={`p-${d.time}`}
+                data-testid="histogram-partial-bucket"
+                x={`${slotPct(i).p0}%`}
+                y={TOP_HEADROOM}
+                width={`${slotPct(i).p1 - slotPct(i).p0}%`}
+                height={plotHeight}
+                className={styles.partialBand}
+                style={{ pointerEvents: 'none' }}
+              />
+            ) : null
+          )}
+
           {bars.map((d, i) => {
-            const x = usePxBars ? i * barPitch : (i / bars.length) * 100;
-            const w = usePxBars ? Math.max(1, barPitch - 1) : (1 / bars.length) * 100 - 0.15;
+            const { p0, p1 } = slotPct(i);
+            if (p1 <= p0) {
+              return null; // outside the domain (e.g. the bucket that starts exactly at the range end)
+            }
+            const x = usePxBars ? (p0 / 100) * containerWidth : p0;
+            const w = usePxBars ? Math.max(1, ((p1 - p0) / 100) * containerWidth - 1) : p1 - p0 - 0.15;
             let yOffset = baselineY;
+            const partial = isPartialBar(i);
 
             return (
-              <g key={d.time}>
+              <g key={d.time} data-testid="histogram-bar" opacity={partial ? 0.45 : undefined}>
                 {visibleLevels.map((level) => {
                   const count = d.levels[level] ?? 0;
                   if (!count) {
@@ -656,18 +807,25 @@ export function VolumeHistogram({
           the same gutter width as the y-axis so they stay aligned under the bars. */}
       <div className={styles.axisRow}>
         <div className={styles.yAxisSpacer} />
-        <div className={styles.axis}>
+        <div
+          className={styles.axis}
+          style={{ height: axisBand }}
+          data-testid="histogram-x-axis"
+          data-domain-from={domain?.t0}
+          data-domain-to={domain?.t1}
+        >
           {xTicks.map((tick) => (
             <span
               key={tick.time}
               className={styles.axisTick}
               style={{
-                left: `${(tick.idx / bars.length) * 100}%`,
+                left: `${tick.pct}%`,
                 transform: `translateX(${tick.anchor === 'start' ? '0' : tick.anchor === 'end' ? '-100%' : '-50%'})`,
+                alignItems: tick.anchor === 'start' ? 'flex-start' : tick.anchor === 'end' ? 'flex-end' : 'center',
               }}
             >
-              {tick.dateLabel && <span className={styles.axisTickDate}>{tick.dateLabel}</span>}
-              {tick.label}
+              <span data-testid="histogram-x-tick">{tick.label}</span>
+              {tick.subLabel && <span className={styles.axisTickDate}>{tick.subLabel}</span>}
             </span>
           ))}
         </div>
@@ -679,35 +837,64 @@ export function VolumeHistogram({
           the numeric tooltip, which never depends on color alone). Click a series to isolate it,
           ctrl/cmd-click to toggle just that one; hover dims every other series' bars. */}
       {hasLegend && (
-        <div className={styles.legend}>
+        <div className={styles.legend} role="list" aria-label="Histogram legend">
           {allLevels.map((level) => {
             const isHidden = hiddenLevels.has(level);
+            const label = level || '(empty)';
             return (
-              <button
+              <div
                 key={level}
-                className={cx(styles.legendItem, isHidden && styles.legendItemHidden)}
-                onClick={(e) => onLegendClick(level, e)}
+                role="listitem"
+                className={styles.legendRow}
                 onMouseEnter={() => setHoveredLevel(level)}
                 onMouseLeave={() => setHoveredLevel((prev) => (prev === level ? null : prev))}
+              >
+              <button
+                type="button"
+                aria-pressed={!isHidden}
+                className={cx(styles.legendItem, isHidden && styles.legendItemHidden)}
+                onClick={(e) => onLegendClick(level, e)}
                 // Level name first — the narrower legend column (see styles.legend) truncates
                 // longer values more readily now, so the full value needs to be recoverable on
                 // hover, not just the click-behavior hint that used to be the whole tooltip.
                 title={`${level || '(empty)'} — ${
                   isHidden
                     ? 'Hidden — click to isolate, ctrl/cmd-click to show'
-                    : onBreakdownFilter
-                    ? 'Click to isolate, ctrl/cmd-click to toggle, shift-click to filter'
-                    : 'Click to isolate, ctrl/cmd-click to toggle'
+                    : canFilterBreakdown
+                    ? 'Click to isolate, ctrl/cmd-click to hide, ⋮ to filter'
+                    : 'Click to isolate, ctrl/cmd-click to hide'
                 }`}
               >
                 <span className={styles.legendSwatchSlot}>
-                  <span
-                    className={styles.legendSwatch}
-                    style={{ background: colorMap[level] ?? OTHER_COLOR }}
-                  />
+                  {isHidden ? (
+                    <span className={styles.legendHiddenIcon} data-testid="legend-hidden-icon">
+                      <Icon name="eye-slash" size="sm" />
+                    </span>
+                  ) : (
+                    <span
+                      className={styles.legendSwatch}
+                      style={{ background: colorMap[level] ?? OTHER_COLOR }}
+                    />
+                  )}
                 </span>
-                <span className={styles.legendLabel}>{level || '(empty)'}</span>
+                <span className={styles.legendLabel}>{label}</span>
               </button>
+              {isFilterableLevel(level) && (
+                <IconButton
+                  name="ellipsis-v"
+                  size="sm"
+                  className={styles.legendMenuBtn}
+                  data-legend-menu
+                  aria-label={`Legend actions for ${label}`}
+                  aria-haspopup="true"
+                  aria-expanded={breakdownPopover?.level === level}
+                  onClick={(e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    setBreakdownPopover({ level, clientX: r.left + r.width / 2, clientY: r.bottom });
+                  }}
+                />
+              )}
+              </div>
             );
           })}
         </div>
@@ -734,10 +921,13 @@ export function VolumeHistogram({
           }}
         >
           <div className={styles.tooltipTime}>
-            {dateTime(hoveredBar.time).format('MMM D, YYYY HH:mm:ss')}
+            {zonedDateTime(hoveredBar.time, timeZone).format('MMM D, YYYY HH:mm:ss')}
           </div>
+          {hovered && isPartialBar(hovered.index) && (
+            <div className={styles.tooltipHint}>Partial bucket: only part of it is in the time range</div>
+          )}
           <div className={styles.tooltipTotal}>
-            Total: {formatCompact(Object.values(hoveredBar.levels).reduce((a, b) => a + b, 0))}
+            Count of records {formatCount(Object.values(hoveredBar.levels).reduce((a, b) => a + b, 0))}
           </div>
           {colorMode !== 'single' &&
             visibleLevels
@@ -750,50 +940,66 @@ export function VolumeHistogram({
                   />
                   <span className={styles.tooltipLevel}>{level || '(empty)'}</span>
                   <span className={styles.tooltipCount}>
-                    {formatCompact(hoveredBar.levels[level])}
+                    {formatCount(hoveredBar.levels[level])}
                   </span>
                 </div>
               ))}
+          {(onSelectRange || canFilterBreakdown) && <div className={styles.tooltipHint}>Right-click to show actions</div>}
         </div>
+      )}
+
+      {pinned && pinnedBar && (
+        <BucketActionsPopover
+          time={pinnedBar.time}
+          bucketMs={bucketMs}
+          clientX={pinned.clientX}
+          clientY={pinned.clientY}
+          series={pinnedSeries}
+          field={breakdownTarget?.field}
+          onAddFilter={onAddFilter}
+          onSelectRange={onSelectRange}
+          onClose={() => setPinned(null)}
+        />
       )}
 
       {/* Breakdown-segment click popover — shown instead of instantly applying a filter, so the
           user picks "for"/"out" rather than guessing what a bare click will do. */}
-      {breakdownPopover && onBreakdownFilter && (
+      {breakdownPopover && breakdownTarget && onAddFilter && (
         <Portal>
           <div className={styles.popoverBackdrop} onClick={() => setBreakdownPopover(null)} />
           <div
+            ref={popoverRef}
             className={styles.popover}
+            role="dialog"
+            aria-label={`Actions for ${breakdownPopover.level || '(empty)'}`}
+            aria-describedby={popoverHintId}
             style={{ left: breakdownPopover.clientX, top: breakdownPopover.clientY }}
             onClick={(e) => e.stopPropagation()}
           >
+            <DialogHint id={popoverHintId} />
             <div className={styles.popoverTitle} title={breakdownPopover.level}>
               {breakdownPopover.level || '(empty)'}
             </div>
-            <Button
-              size="sm"
-              variant="secondary"
-              icon="filter-plus"
-              fill="text"
-              onClick={() => {
-                onBreakdownFilter(breakdownPopover.level, '=');
-                setBreakdownPopover(null);
-              }}
-            >
-              Filter for value
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              icon="filter-minus"
-              fill="text"
-              onClick={() => {
-                onBreakdownFilter(breakdownPopover.level, '!=');
-                setBreakdownPopover(null);
-              }}
-            >
-              Filter out value
-            </Button>
+            {valueActions(
+              { field: breakdownTarget.field, value: breakdownPopover.level },
+              { addFilter: onAddFilter, copyText: copyToClipboard },
+              ['filterFor', 'filterOut']
+            ).map((a) => (
+              <Button
+                key={a.id}
+                size="sm"
+                variant="secondary"
+                icon={a.icon}
+                fill="text"
+                aria-label={a.ariaLabel}
+                onClick={() => {
+                  a.run();
+                  setBreakdownPopover(null);
+                }}
+              >
+                {a.tooltip}
+              </Button>
+            ))}
           </div>
         </Portal>
       )}
@@ -855,7 +1061,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
     display: flex;
     align-items: center;
     justify-content: center;
-    background: ${theme.colors.background.primary}99;
+    background: ${theme.colors.background.primary}55;
     pointer-events: none;
   `,
   chartRow: css`
@@ -863,7 +1069,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
     align-items: stretch;
   `,
   // Fixed width (not content-sized: children below are position:absolute, out of flow, so an
-  // "auto" width here would just collapse to 0). Sized for the widest label formatCompact can
+  // "auto" width here would just collapse to 0). Sized for the widest y-axis label it can
   // realistically produce ("999.9 K", "1.5 M", …) plus a deliberate gap before the plot area —
   // labels sitting nearly flush against the axis line reads as cramped, so this pads it out.
   // yAxisSpacer must match exactly so the axis row below stays aligned with the bars above it.
@@ -942,6 +1148,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
     min-width: 0;
     height: ${X_AXIS_BAND}px;
     font-size: 11px;
+    line-height: 13px;
     color: ${theme.colors.text.disabled};
     font-variant-numeric: tabular-nums;
   `,
@@ -955,14 +1162,35 @@ const getStyles = (theme: GrafanaTheme2) => ({
   axisTickDate: css`
     font-size: 11px;
   `,
+  partialBand: css`
+    fill: ${theme.colors.text.disabled};
+    opacity: 0.12;
+  `,
+  legendRow: css`
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    &:hover [data-legend-menu],
+    &:focus-within [data-legend-menu] {
+      opacity: 1;
+    }
+  `,
+  // ⋮ appears on hover / keyboard focus of its row (spec: "Hover shows ⋮").
+  legendMenuBtn: css`
+    opacity: 0;
+    flex-shrink: 0;
+    margin: 0;
+  `,
   legendItem: css`
+    flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: ${theme.spacing(0.5)};
     background: transparent;
     border: none;
     cursor: pointer;
-    padding: 2px 0;
+    padding: ${theme.spacing(0.25, 0)};
     border-radius: ${theme.shape.radius.default};
     text-align: left;
     &:hover { background: ${theme.colors.action.hover}; }
@@ -976,6 +1204,10 @@ const getStyles = (theme: GrafanaTheme2) => ({
     display: flex;
     align-items: center;
     justify-content: center;
+  `,
+  legendHiddenIcon: css`
+    display: flex;
+    color: ${theme.colors.text.secondary};
   `,
   legendSwatch: css`
     width: 10px;
@@ -1000,6 +1232,11 @@ const getStyles = (theme: GrafanaTheme2) => ({
     padding: ${theme.spacing(1)};
     min-width: 160px;
     font-size: ${theme.typography.bodySmall.fontSize};
+  `,
+  tooltipHint: css`
+    margin-top: ${theme.spacing(0.5)};
+    font-size: ${theme.typography.bodySmall.fontSize};
+    color: ${theme.colors.text.secondary};
   `,
   tooltipTime: css`
     font-weight: ${theme.typography.fontWeightMedium};

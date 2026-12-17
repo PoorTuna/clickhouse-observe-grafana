@@ -22,11 +22,27 @@ export type QueryOp =
   | 'mapKeys'
   | 'jsonPaths'
   | 'fieldValues'
+  /** Discover "Search entire time range": min / max event time (src/sql/timeBounds.ts). */
+  | 'timeBounds'
+  /** Field statistics tab batch profile (src/sql/fieldStats.ts). */
+  | 'fieldStats'
   | 'traceLink'
   | 'wizardDatabases'
   | 'wizardTables'
   | 'wizardColumns'
   | 'wizardJsonPaths'
+  /** One sample value of a numeric time column, to guess its epoch unit (PLAN #16d). */
+  | 'wizardTimeSample'
+  /** The Visualize (Lens) page's chart query (src/lens/compile.ts). */
+  | 'lens'
+  /** Visualize reference line values and annotation events (LENS-LAYER-01, src/lens/useLayerData.ts). */
+  | 'lensLayers'
+  /** An APM contract (src/apm/contracts/); the request's refId names the contract (DC-* id). */
+  | 'apm'
+  /** Surrounding documents (DISC-DOC-02): anchor lookup and the newer / older searches. */
+  | 'context'
+  /** Discover "Export tab results (CSV)" (DISC-SESSION-01). */
+  | 'export'
   /** The diagnostics drawer's own system.query_log lookup (see diag/serverStats.ts) — reserved so
    *  it can be excluded from log_comment tagging (it must never appear in its own results) and
    *  run untraced (see runQuery.ts's runQueryUntracedRows), so it never clutters the activity

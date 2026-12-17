@@ -6,10 +6,25 @@
  * from the query request's time range automatically.
  */
 
-import { BreakdownSel, ColumnMapping, FilterPill, FilterOp, LogsQueryState, SourceConfig } from '../types';
+import { isCondGroup, isDateBound, isNumericBound } from './filters';
+import { isIntegerLiteral } from './fieldModel';
+import { BreakdownSel, FilterCondGroup, FilterPill, FilterOp, LogsQueryState, SelectedColumn, SourceConfig } from '../types';
 import { resolveField, FieldIndex } from './fields';
 import { parseKql, kqlToSql } from './kql';
+import {
+  anyElementPredicate,
+  equalsLhs,
+  existsPredicate,
+  integerCompareSpec,
+  integerEqualsPredicate,
+  likeLhs,
+  listPredicate,
+  missingPredicate,
+  numericLhs,
+} from './fieldPredicates';
 import { configSettingsFragments, queryTimeoutFragments, withSettings } from './settings';
+import { readRowId, rowIdSelects } from './rowId';
+import { isConvertedTimestamp, timeExpr } from './timeExpr';
 
 /**
  * Row-object keys for buildLogsQuery's core (fixed-role) columns. `__`-prefixed so they can't
@@ -52,11 +67,18 @@ export function logRowKey(row: Record<string, unknown>, config?: SourceConfig): 
 }
 
 const BARE_IDENT = '[A-Za-z_][A-Za-z0-9_]*';
-/** A double-quoted SQL identifier using this file's own quoteIdentifier()/quoteDottedPath()
- *  escaping convention (embedded `"` doubled) — matches a single dotted-path segment quoteDottedPath
- *  produces for a segment that isn't bare-safe (e.g. a JSON path like `user-id`). */
-const QUOTED_IDENT = '"(?:[^"]|"")*"';
+/** A double-quoted SQL identifier exactly as ClickHouse's lexer reads one: inside the quotes a
+ *  backslash escapes the next character and `""` is an escaped quote. Mirroring the lexer (not just
+ *  "doubled quotes") matters: `"x\""` is ONE identifier to ClickHouse, so a regex that ignored the
+ *  backslash would end it early and let the rest pass as trusted SQL. */
+const QUOTED_IDENT = '"(?:[^"\\\\]|""|\\\\[\\s\\S])*"';
 const IDENT = `(?:${BARE_IDENT}|${QUOTED_IDENT})`;
+const QUOTED_IDENT_RE = new RegExp(`^${QUOTED_IDENT}$`);
+
+/** Whether `expr` is exactly one double-quoted identifier (as ClickHouse's lexer reads it). */
+export function isQuotedIdentifier(expr: string): boolean {
+  return QUOTED_IDENT_RE.test(expr);
+}
 /** A single-quoted SQL string literal using this file's own quoteString() escaping convention
  *  (backslash escaped first, then embedded single quotes) — matches what quoteString() actually
  *  produces, so this only recognizes a literal that really is safely escaped, not just "has quotes
@@ -64,7 +86,10 @@ const IDENT = `(?:${BARE_IDENT}|${QUOTED_IDENT})`;
 const SAFE_STRING_LITERAL = `'(?:[^'\\\\]|\\\\.)*'`;
 
 const MAP_ACCESSOR_RE = new RegExp(`^${IDENT}\\[${SAFE_STRING_LITERAL}\\]$`);
-const DOTTED_PATH_RE = new RegExp(`^${IDENT}(\\.${IDENT})+$`);
+/** Optional typed-subcolumn suffix of a dynamic JSON path (`.:Int64`, `` .:`Array(Nullable(String))` ``,
+ *  see sql/jsonPaths.ts): a bare type name, or a backticked one of letters, digits and parentheses only. */
+const TYPED_SUBCOLUMN = '(?:\\.:(?:[A-Za-z][A-Za-z0-9]*|`[A-Za-z0-9()]+`))?';
+const DOTTED_PATH_RE = new RegExp(`^${IDENT}(\\.${IDENT})+${TYPED_SUBCOLUMN}$`);
 
 /**
  * Recognizes a `name` that is a well-formed Map accessor (`Col['key']`, with a properly escaped
@@ -79,6 +104,49 @@ const DOTTED_PATH_RE = new RegExp(`^${IDENT}(\\.${IDENT})+$`);
  */
 export function looksLikeMapAccessor(name: string): boolean {
   return MAP_ACCESSOR_RE.test(name);
+}
+
+const MAP_PARTS_RE = new RegExp(`^(${IDENT})\\[(${SAFE_STRING_LITERAL})\\]$`);
+/**
+ * `mapContains(col, 'key')` of a Map accessor, or null for any other expression. ClickHouse reads a
+ * key the record does not have as '' / 0, so "has a value" must be asked for.
+ */
+export function mapHasKey(expr: string): string | null {
+  const m = MAP_PARTS_RE.exec(expr);
+  return m ? `mapContains(${m[1]}, ${m[2]})` : null;
+}
+
+const SAFE_ALIAS_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const BARE_IDENT_RE = new RegExp(`^${BARE_IDENT}$`);
+
+/**
+ * A SELECT alias / ORDER BY name that is safe to emit unquoted: a plain identifier. Column keys are
+ * generated this way (makeColumnKey, CORE_ALIAS), so anything else came from a URL or storage.
+ */
+export function isSafeAlias(name: unknown): name is string {
+  return typeof name === 'string' && SAFE_ALIAS_RE.test(name);
+}
+
+/**
+ * A column expression that is safe to emit as-is: a bare identifier, a well-formed Map accessor
+ * (`Col['key']`) or a dotted identifier path (`Payload.user.id`, quoted segments allowed) — the
+ * shapes field discovery produces. None of these grammars can express anything but a column
+ * reference, so a hostile string from a URL or saved search can't pass.
+ */
+export function isSafeColumnExpr(expr: unknown): expr is string {
+  return typeof expr === 'string' && (BARE_IDENT_RE.test(expr) || looksLikeTrustedExpr(expr));
+}
+
+/** `expr AS key` for the user-added (non-core) columns that pass both checks; others are skipped. */
+/** Id of the virtual "Document" grid column (every field of the row, like Kibana's Document /
+ *  _source column). It has no SQL expression of its own: selecting it makes the grid projection
+ *  also carry `*`, so the row has every field to render. */
+export const DOCUMENT_COLUMN_ID = '__document';
+
+function extraColumnSelects(columns: SelectedColumn[]): string[] {
+  return columns
+    .filter((col) => !col.isCore && isSafeAlias(col.key) && isSafeColumnExpr(col.sqlExpr))
+    .map((col) => `${col.sqlExpr} AS ${col.key}`);
 }
 
 /**
@@ -100,11 +168,20 @@ export function looksLikeTrustedExpr(name: string): boolean {
   return MAP_ACCESSOR_RE.test(name) || DOTTED_PATH_RE.test(name);
 }
 
+/**
+ * Double-quotes one identifier part. ClickHouse treats `\` as an escape inside quoted identifiers,
+ * so backslashes are escaped first, then quotes doubled: a name ending in `\"` can't close the
+ * identifier early and smuggle SQL after it.
+ */
+export function quoteIdentPart(name: string): string {
+  return `"${name.replace(/\\/g, '\\\\').replace(/"/g, '""')}"`;
+}
+
 export function quoteIdentifier(name: string): string {
   if (looksLikeTrustedExpr(name)) {
     return name;
   }
-  return `"${name.replace(/"/g, '""')}"`;
+  return quoteIdentPart(name);
 }
 
 export function quoteString(value: string): string {
@@ -127,7 +204,7 @@ export function quoteString(value: string): string {
  */
 export function quoteDottedPath(root: string, path: string): string {
   const quoteSegment = (seg: string) =>
-    /^[A-Za-z_][A-Za-z0-9_]*$/.test(seg) ? seg : `"${seg.replace(/"/g, '""')}"`;
+    /^[A-Za-z_][A-Za-z0-9_]*$/.test(seg) ? seg : quoteIdentPart(seg);
   return [root, ...path.split('.')].map(quoteSegment).join('.');
 }
 
@@ -154,7 +231,7 @@ export function escapeLike(value: string): string {
 }
 
 export function tableRef(config: SourceConfig, table: string): string {
-  return `"${config.database}"."${table}"`;
+  return `${quoteIdentPart(config.database)}.${quoteIdentPart(table)}`;
 }
 
 /**
@@ -173,9 +250,10 @@ export function tableRef(config: SourceConfig, table: string): string {
  * `*` to fall back on, so it's the one projection that still needs a fixed, collision-proof name
  * here; logRowKey() bridges the two shapes by also checking the raw name when the alias is absent.
  */
-function buildCoreSelectAliases(c: ColumnMapping): string[] {
+function buildCoreSelectAliases(config: SourceConfig): string[] {
+  const c = config.columns;
   return [
-    c.timestamp ? `${c.timestamp} AS ${CORE_ALIAS.timestamp}` : null,
+    c.timestamp ? `${timeExpr(config)} AS ${CORE_ALIAS.timestamp}` : null,
     c.body ? `${c.body} AS ${CORE_ALIAS.body}` : null,
     c.severity ? `${c.severity} AS ${CORE_ALIAS.severity}` : null,
     c.traceId ? `${c.traceId} AS ${CORE_ALIAS.traceId}` : null,
@@ -199,11 +277,33 @@ function filterOpToSql(op: FilterOp): string {
       return 'NOT IN';
     case 'exists':
     case 'not_exists':
+    case 'gte':
+    case 'lt':
+    case 'between':
+    case 'not_between':
       return ''; // handled separately below
   }
 }
 
+/** Compiles a compound pill: each leaf through buildFilterClause (values / identifiers quoted
+ *  there), every item and group parenthesised so precedence never leaks. */
+function buildCondGroupClause(g: FilterCondGroup, config: SourceConfig, index?: FieldIndex): string {
+  const parts = g.items.map((it) =>
+    isCondGroup(it)
+      ? buildCondGroupClause(it, config, index)
+      : buildFilterClause({ id: '', field: it.field, op: it.op, value: it.value, values: it.values }, config, index)
+  );
+  if (parts.length === 0) {
+    return '1=1';
+  }
+  return parts.length === 1 ? parts[0] : `(${parts.map((c) => `(${c})`).join(g.join === 'or' ? ' OR ' : ' AND ')})`;
+}
+
 function buildFilterClause(filter: FilterPill, config: SourceConfig, index?: FieldIndex): string {
+  if (filter.cond) {
+    const clause = buildCondGroupClause(filter.cond, config, index);
+    return filter.negate ? `NOT (${clause})` : clause;
+  }
   const value = filter.value.trim();
   const resolved = resolveField(filter.field, config, index);
   const sqlExprRaw = resolved ? resolved.sqlExpr : filter.field;
@@ -212,11 +312,12 @@ function buildFilterClause(filter: FilterPill, config: SourceConfig, index?: Fie
   // cosmetic: unlike every other branch below, this one used to interpolate sqlExprRaw directly
   // with no quoting at all, so a hostile filter.field reached raw SQL regardless of the
   // looksLikeTrustedExpr() fix elsewhere in this file (see C1 in the audit plan).
+  // Shapes per field kind (JSON array / whole JSON column / NULL-safe path) shared with KQL `field:*`.
   if (filter.op === 'exists') {
-    return `notEmpty(toString(${quoteIdentifier(sqlExprRaw)}))`;
+    return existsPredicate(quoteIdentifier(sqlExprRaw), resolved);
   }
   if (filter.op === 'not_exists') {
-    return `empty(toString(${quoteIdentifier(sqlExprRaw)}))`;
+    return missingPredicate(quoteIdentifier(sqlExprRaw), resolved);
   }
 
   // one_of / not_one_of — use IN (...) / NOT IN (...)
@@ -226,11 +327,59 @@ function buildFilterClause(filter: FilterPill, config: SourceConfig, index?: Fie
       // guard: empty value set → always false / always true
       return filter.op === 'one_of' ? '1=0' : '1=1';
     }
-    const col = quoteIdentifier(sqlExprRaw);
+    const listed = listPredicate(quoteIdentifier(sqlExprRaw), resolved, vals, quoteString);
+    if (listed) {
+      return filter.op === 'one_of' ? listed : `NOT ${listed}`;
+    }
+    const intSpec = integerCompareSpec(quoteIdentifier(sqlExprRaw), resolved);
+    const intList = intSpec && integerEqualsPredicate(quoteIdentifier(sqlExprRaw), intSpec, vals);
+    if (intList) {
+      return filter.op === 'one_of' ? intList : `NOT (${intList})`;
+    }
+    const col = equalsLhs(quoteIdentifier(sqlExprRaw), resolved);
     const list = vals.map(quoteString).join(', ');
     return filter.op === 'one_of'
       ? `${col} IN (${list})`
       : `${col} NOT IN (${list})`;
+  }
+
+  // Range ops — gte / lt / between / not_between.
+  //  - Bounds must be a plain number or an ISO-like date (isNumericBound / isDateBound), so
+  //    `BETWEEN '1s' AND '5s'` can never reach ClickHouse; a pill with an invalid or missing bound
+  //    is skipped (matches nothing: 1=0; not_between: 1=1, like an empty one_of set).
+  //  - Every bound still goes through quoteString(), the column through quoteIdentifier().
+  //  - A Map value (always read as text) compares numerically: toFloat64OrNull(toString(col)) so
+  //    '9' < '10' and Map(String, Float64) values work too; only numeric bounds are valid there.
+  //    On that path the negative ops (lt, not_between) are NOT ifNull(positive, 0), so a row whose
+  //    key is missing or non-numeric lands on exactly one side of an include / exclude pair.
+  if (filter.op === 'gte' || filter.op === 'lt' || filter.op === 'between' || filter.op === 'not_between') {
+    // JSON paths compare the same way: a Dynamic / Nullable value, missing on some rows.
+    const mapValue = resolved?.kind === 'map' || resolved?.kind === 'json';
+    const isPair = filter.op === 'between' || filter.op === 'not_between';
+    const bounds = (isPair ? (filter.values ?? []).slice(0, 2) : [value]).map((v) => v.trim());
+    // An integer column takes numbers only (a date string fails to parse as one).
+    const intSpec = mapValue ? undefined : integerCompareSpec(quoteIdentifier(sqlExprRaw), resolved);
+    const validBound = (v: string) => (mapValue || intSpec ? isNumericBound(v) : isNumericBound(v) || isDateBound(v));
+    if (bounds.length !== (isPair ? 2 : 1) || !bounds.every(validBound)) {
+      return filter.op === 'not_between' ? '1=1' : '1=0';
+    }
+    const col = quoteIdentifier(sqlExprRaw);
+    // A decimal / out-of-range bound compares as Float64: `intCol >= '1.5'` fails to parse in ClickHouse.
+    const floatBound = !!intSpec && !bounds.every((b) => isIntegerLiteral(b, intSpec));
+    const lhs = mapValue ? numericLhs(col, resolved) : floatBound ? `toFloat64(${col})` : col;
+    const lit = (v: string) => (mapValue ? `toFloat64OrNull(${quoteString(v)})` : quoteString(v));
+    const positive = isPair
+      ? `${lhs} BETWEEN ${lit(bounds[0])} AND ${lit(bounds[1])}`
+      : `${lhs} >= ${lit(bounds[0])}`;
+    switch (filter.op) {
+      case 'gte':
+      case 'between':
+        return positive;
+      case 'lt':
+        return mapValue ? `NOT ifNull(${positive}, 0)` : `${lhs} < ${lit(bounds[0])}`;
+      default: // not_between
+        return mapValue ? `NOT ifNull(${positive}, 0)` : `${lhs} NOT BETWEEN ${lit(bounds[0])} AND ${lit(bounds[1])}`;
+    }
   }
 
   // Standard single-value ops: =, !=, contains, not_contains
@@ -257,10 +406,35 @@ function buildFilterClause(filter: FilterPill, config: SourceConfig, index?: Fie
 
   const col = quoteIdentifier(sqlExpr);
   const op = filterOpToSql(filter.op);
-  if (op === 'ILIKE' || op === 'NOT ILIKE') {
-    return `${col} ${op} ${quoteString('%' + value + '%')}`;
+  const like = op === 'ILIKE' || op === 'NOT ILIKE';
+  if (resolved.jsonContainer) {
+    // A whole JSON column has no single value (`Payload = 'x'` fails parsing 'x' as JSON), as in KQL.
+    return negate ? 'NOT 0' : '0';
   }
-  return `${col} ${op} ${quoteString(value)}`;
+  if (resolved.array && like) {
+    // A JSON array path: any element matches (`arr ILIKE 'x'` itself fails in ClickHouse).
+    const any = anyElementPredicate(col, quoteString('%' + value + '%'), true);
+    return negate ? `NOT ${any}` : any;
+  }
+  const listed = like ? undefined : listPredicate(col, resolved, [value], quoteString);
+  if (listed) {
+    return negate ? `NOT ${listed}` : listed;
+  }
+  if (like) {
+    // A JSON path can be numeric / boolean, which ILIKE refuses.
+    return `${likeLhs(col, resolved)} ${op} ${quoteString('%' + value + '%')}`;
+  }
+  const hasKey = value === '' ? mapHasKey(col) : null;
+  if (hasKey) {
+    // An empty Map value: a record without the key has no value, not an empty one.
+    return `${negate ? 'NOT ' : ''}(${hasKey} AND ${equalsLhs(col, resolved)} = '')`;
+  }
+  const intSpec = integerCompareSpec(col, resolved);
+  const intEq = intSpec && integerEqualsPredicate(col, intSpec, [value]);
+  if (intEq) {
+    return negate ? `NOT (${intEq})` : intEq;
+  }
+  return `${equalsLhs(col, resolved)} ${op} ${quoteString(value)}`;
 }
 
 /**
@@ -297,27 +471,26 @@ export function buildSearchClause(search: string, config: SourceConfig, index?: 
  * already keeps (`ts BETWEEN from AND to`):
  *   - upper bound: `f` truncates, so `P = f(ts) <= ts <= to`, i.e. `P <= to` always holds — never
  *     needs widening at all (the `+ 1 SECOND` below is symmetry/margin, not load-bearing).
- *   - lower bound: `f` is monotonic non-decreasing, so `ts >= from ⇒ P = f(ts) >= f(from)`. `f`
- *     truncates, so `f(from) <= from` — `f(from)` can sit below `from` by up to one truncation
- *     unit (e.g. up to ~1 day for toDate). `from - 1 SECOND` is therefore not a general proof for
- *     every whitelisted wrapper — it is deliberately *not* relied on as one: this predicate is
- *     ANDed with the fine predicate, never replacing it, so a coarse lower bound that's slightly
- *     too tight would only risk pruning too much, which the fine predicate can't rescue. The 1
- *     second margin exists only to absorb boundary/rounding jitter for second-granularity `f`
- *     (toDateTime/toStartOfSecond); a day-granularity `f` (toDate) is still safe because ClickHouse
- *     evaluates a MinMax/partition predicate against the *stored* coarse value's actual min/max per
- *     part, not by re-deriving `f(from)` symbolically — a part containing any row with
- *     `ts >= from` necessarily also contains a `P` value `>= f(from)`, i.e. within that part's own
- *     `[min(P), max(P)]` range, which the index check compares directly, not against `from - 1s`.
+ *   - lower bound: `f` is monotonic non-decreasing, so `ts >= from` implies `P >= f(from)`, and
+ *     `f(from)` sits below `from` by at most one truncation unit. The bound is therefore widened by
+ *     that unit (`config.pruneWidenSeconds`: 1 s for toDateTime, an hour for toStartOfHour, two days
+ *     for a `Date`, which ClickHouse compares as midnight in the server's zone). The predicate is a
+ *     real row filter, so a bound that is too tight would drop rows, not just prune less.
  * This is why pruneColumn.ts requires the whitelist (rather than accepting any DEFAULT/
  * MATERIALIZED expression) and why this predicate is additive, never a replacement.
  */
-function coarsePrunePredicate(config: SourceConfig): string | null {
+export function coarsePrunePredicate(config: SourceConfig): string | null {
+  return pruneBetween(config, '$__fromTime', '$__toTime');
+}
+
+/** `P` within [from, to] (SQL time expressions; null = open side), widened; null without a prune column. */
+export function pruneBetween(config: SourceConfig, from: string | null, to: string | null): string | null {
   const p = config.columns.partitionTimestamp;
   if (!p || p === '-') {
     return null;
   }
-  return `${p} >= $__fromTime - INTERVAL 1 SECOND AND ${p} <= $__toTime + INTERVAL 1 SECOND`;
+  const widen = `INTERVAL ${config.pruneWidenSeconds ?? 1} SECOND`;
+  return [from && `${p} >= ${from} - ${widen}`, to && `${p} <= ${to} + ${widen}`].filter(Boolean).join(' AND ') || null;
 }
 
 /** Build the WHERE conditions shared across logs, volume, and field-stats queries. */
@@ -325,9 +498,8 @@ export function buildWhereConditions(config: SourceConfig, state: LogsQueryState
   const conditions: string[] = [];
   // Only add the time filter when a timestamp column is mapped (no-time views skip this).
   if (config.columns.timestamp) {
-    conditions.push(
-      `${config.columns.timestamp} >= $__fromTime AND ${config.columns.timestamp} <= $__toTime`
-    );
+    const ts = timeExpr(config);
+    conditions.push(`${ts} >= $__fromTime AND ${ts} <= $__toTime`);
     const coarse = coarsePrunePredicate(config);
     if (coarse) {
       conditions.push(coarse);
@@ -336,13 +508,43 @@ export function buildWhereConditions(config: SourceConfig, state: LogsQueryState
   if (state.search.trim()) {
     conditions.push(buildSearchClause(state.search, config, index));
   }
-  for (const f of state.filters) {
+  conditions.push(...buildFilterConditions(state.filters, config, index));
+  return conditions;
+}
+
+/**
+ * One WHERE condition per enabled filter, except that the enabled pills of an OR group
+ * (`group` + `groupOp: 'or'`) become a single `(a OR b)` condition placed where the group's first
+ * enabled pill stands. AND groups are the plain top-level AND. Every clause still goes through
+ * buildFilterClause (values quoted there).
+ */
+export function buildFilterConditions(filters: FilterPill[], config: SourceConfig, index?: FieldIndex): string[] {
+  const out: string[] = [];
+  const orGroups = new Map<string, number>(); // group id -> index into `out`
+  const orClauses = new Map<string, string[]>();
+  for (const f of filters) {
     if (f.disabled) {
       continue;
     }
-    conditions.push(buildFilterClause(f, config, index));
+    const clause = buildFilterClause(f, config, index);
+    if (f.group && f.groupOp === 'or') {
+      const list = orClauses.get(f.group);
+      if (list) {
+        list.push(clause);
+      } else {
+        orClauses.set(f.group, [clause]);
+        orGroups.set(f.group, out.length);
+        out.push('');
+      }
+    } else {
+      out.push(clause);
+    }
   }
-  return conditions;
+  for (const [group, at] of orGroups) {
+    const list = orClauses.get(group)!;
+    out[at] = list.length === 1 ? list[0] : `(${list.map((c) => `(${c})`).join(' OR ')})`;
+  }
+  return out;
 }
 
 export interface BuildLogsQueryOpts {
@@ -356,14 +558,21 @@ export interface BuildLogsQueryOpts {
    * Callers that don't pass this get the historical SELECT * behavior unchanged.
    */
   projection?: 'grid' | 'full';
+  /**
+   * Grid projection only: also select the table's row id (`_part` + `_part_offset`, see
+   * sql/rowId.ts) when `config.rowId` says the table has one, so the detail drawer can fetch the
+   * row by id. Only Discover's own list queries ask for it — exports and panels don't need it.
+   */
+  rowIds?: boolean;
 }
 
 /** Maps a CORE_ALIAS name back to the real column it was standing in for, so a sort column chosen
  *  against the grid projection (which is always aliased) still resolves against a non-grid
  *  projection (bare SELECT *, no aliases) — see buildLogsQuery's sortCol handling below. */
-function coreAliasToRawColumn(alias: string, c: ColumnMapping): string | undefined {
+function coreAliasToRawColumn(alias: string, config: SourceConfig): string | undefined {
+  const c = config.columns;
   switch (alias) {
-    case CORE_ALIAS.timestamp: return c.timestamp;
+    case CORE_ALIAS.timestamp: return timeExpr(config);
     case CORE_ALIAS.body: return c.body;
     case CORE_ALIAS.severity: return c.severity;
     case CORE_ALIAS.serviceName: return c.serviceName;
@@ -386,21 +595,36 @@ export function buildLogsQuery(
   // Extra SELECT for user-added non-core columns — kept in every projection, including the bare
   // SELECT * one: a user-added column's sqlExpr can be an arbitrary expression (a Map accessor, a
   // JSON path, a function call), not necessarily a real column `*` would already cover.
-  const extraSelect = (state.columns ?? [])
-    .filter((col) => !col.isCore)
-    .map((col) => `${col.sqlExpr} AS ${col.key}`);
+  // Defence in depth: columns are rebuilt from trusted sources when restored (sanitizeColumns in
+  // data/columns.ts), and an unsafe alias or expression is still never emitted here.
+  const extraSelect = extraColumnSelects(state.columns ?? []);
 
   // Grid projection has no `*` to fall back on, so it still needs the core columns aliased
   // in — that's the one thing this projection's own SELECT list has to provide. Grid projection
   // only ever omits `*` when there's at least one aliased/extra column to take its place — an
   // arbitrary table with nothing mapped and no user-added columns would otherwise produce an
   // empty (invalid) SELECT list, so fall back to `*` in that case.
-  const coreSelect = isGrid ? buildCoreSelectAliases(c) : [];
-  const gridSelect = [...coreSelect, ...extraSelect];
-  const selectParts = isGrid && gridSelect.length > 0 ? gridSelect : ['*', ...extraSelect];
+  const coreSelect = isGrid ? buildCoreSelectAliases(config) : [];
+  const idSelect = isGrid && opts?.rowIds ? rowIdSelects(config.rowId) : [];
+  const gridSelect = [...coreSelect, ...extraSelect, ...idSelect];
+  // A converted time field (PLAN #16d) is not a real column, so a bare SELECT * row would only
+  // carry the raw epoch / text value. Alias the converted value in every projection so grid and
+  // hydrated rows share the same time value (logRowKey, detail panel, compare).
+  const convertedTime = !isGrid && isConvertedTimestamp(config) ? [`${timeExpr(config)} AS ${CORE_ALIAS.timestamp}`] : [];
+  // The Document column needs every field of the row: grid projection keeps its aliases (sort,
+  // level, time) and adds `*` in front.
+  const wantsDocument = isGrid && (state.columns ?? []).some((col) => col.id === DOCUMENT_COLUMN_ID);
+  const selectParts = wantsDocument
+    ? ['*', ...gridSelect]
+    : isGrid && gridSelect.length > 0
+      ? gridSelect
+      : ['*', ...convertedTime, ...extraSelect];
   const conditions = buildWhereConditions(config, state, index);
 
-  let sortCol = state.sort?.col ?? (c.timestamp ? CORE_ALIAS.timestamp : null);
+  // The sort column comes from the URL / saved searches: only a plain identifier (a CORE_ALIAS or
+  // a column key) is accepted; anything else falls back to the default sort.
+  const defaultSort = c.timestamp ? CORE_ALIAS.timestamp : null;
+  let sortCol = isSafeAlias(state.sort?.col) ? state.sort!.col : defaultSort;
   if (sortCol && !isGrid) {
     // A sort column carried over from the grid (either the default above, or a value the user
     // picked by clicking a grid column header — those are always CORE_ALIAS names, since that's
@@ -408,16 +632,20 @@ export function buildLogsQuery(
     // query, which emits no such alias. Translate it back to the real column name `*` already
     // provides. Anything else — an extraSelect column's own key, or an already-raw name — passes
     // through unchanged; extraSelect's aliases are still emitted in every projection.
-    sortCol = coreAliasToRawColumn(sortCol, c) ?? sortCol;
+    sortCol = coreAliasToRawColumn(sortCol, config) ?? sortCol;
   }
-  const sortDir = (state.sort?.dir ?? 'desc').toUpperCase();
+  const sortDir = state.sort?.dir === 'asc' ? 'ASC' : 'DESC';
+  // Kibana breaks ties of any non-time sort by time, newest first: without it, rows sharing a
+  // sort value come back in arbitrary (and page-to-page unstable) order.
+  const timeTie = c.timestamp ? (isGrid ? CORE_ALIAS.timestamp : timeExpr(config)) : null;
+  const tieBreak = sortCol && timeTie && sortCol !== timeTie && sortCol !== CORE_ALIAS.timestamp ? `, ${timeTie} DESC` : '';
 
   return withSettings(
     [
       `SELECT ${selectParts.join(', ')}`,
       `FROM ${tbl}`,
       conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : null,
-      sortCol ? `ORDER BY ${sortCol} ${sortDir}` : null,
+      sortCol ? `ORDER BY ${sortCol} ${sortDir}${tieBreak}` : null,
       pagination
         ? `LIMIT ${pagination.limit} OFFSET ${pagination.offset}`
         : `LIMIT ${state.limit}`,
@@ -480,6 +708,54 @@ function coerceEpochMs(value: unknown): number | null {
 }
 
 /**
+ * WHERE conditions matching one grid row (1 ms window around its timestamp + equality on the
+ * mapped body / severity / service) — shared by buildLogDetailQuery and the surrounding-documents
+ * anchor lookup. null when no timestamp is mapped or the row's timestamp can't be parsed.
+ */
+function detailRowConditions(config: SourceConfig, row: Record<string, unknown>): string[] | null {
+  const time = detailTimeConditions(config, row);
+  return time ? [...time, ...detailContentConditions(config, row)] : null;
+}
+
+/** The 1 ms window around a grid row's timestamp (+ coarse pruning); null when unmapped/unparsable. */
+function detailTimeConditions(config: SourceConfig, row: Record<string, unknown>): string[] | null {
+  if (!config.columns.timestamp) {
+    return null;
+  }
+  const tsMs = coerceEpochMs(row[CORE_ALIAS.timestamp]);
+  if (tsMs === null) {
+    return null;
+  }
+  // timeExpr: a converted (epoch / text) time field compares as DateTime64 (PLAN #16d).
+  const ts = timeExpr(config);
+  const conditions = [
+    `${ts} >= fromUnixTimestamp64Milli(${tsMs})`,
+    `${ts} < fromUnixTimestamp64Milli(${tsMs + 1})`,
+  ];
+  const coarse = pruneBetween(config, `fromUnixTimestamp64Milli(${tsMs})`, `fromUnixTimestamp64Milli(${tsMs + 1})`);
+  if (coarse) {
+    conditions.push(coarse);
+  }
+  return conditions;
+}
+
+/** Equality on the grid row's mapped body / severity / service values. */
+function detailContentConditions(config: SourceConfig, row: Record<string, unknown>): string[] {
+  const c = config.columns;
+  const conditions: string[] = [];
+  if (c.body && row[CORE_ALIAS.body] !== undefined) {
+    conditions.push(`${c.body} = ${quoteString(String(row[CORE_ALIAS.body] ?? ''))}`);
+  }
+  if (c.severity && row[CORE_ALIAS.severity] !== undefined) {
+    conditions.push(`${c.severity} = ${quoteString(String(row[CORE_ALIAS.severity] ?? ''))}`);
+  }
+  if (c.serviceName && row[CORE_ALIAS.serviceName] !== undefined) {
+    conditions.push(`${c.serviceName} = ${quoteString(String(row[CORE_ALIAS.serviceName] ?? ''))}`);
+  }
+  return conditions;
+}
+
+/**
  * Fetches just the single row the log detail drawer was opened for, instead of hydratePage's
  * whole-page `SELECT *` (see hydratePage's doc comment in LogsExplorer.tsx for the cost that
  * replaces). WHERE narrows to a one-millisecond window around the clicked row's timestamp rather
@@ -510,44 +786,19 @@ export function buildLogDetailQuery(
   row: Record<string, unknown>,
   index?: FieldIndex
 ): string {
-  const c = config.columns;
-  if (!c.timestamp) {
-    return '';
-  }
-  const tsMs = coerceEpochMs(row[CORE_ALIAS.timestamp]);
-  if (tsMs === null) {
-    return '';
-  }
-  const tbl = tableRef(config, config.logsTable);
-
-  const conditions = [
-    `${c.timestamp} >= fromUnixTimestamp64Milli(${tsMs})`,
-    `${c.timestamp} < fromUnixTimestamp64Milli(${tsMs + 1})`,
-  ];
-  const coarse = config.columns.partitionTimestamp && config.columns.partitionTimestamp !== '-'
-    ? `${config.columns.partitionTimestamp} >= fromUnixTimestamp64Milli(${tsMs}) - INTERVAL 1 SECOND AND ${config.columns.partitionTimestamp} <= fromUnixTimestamp64Milli(${tsMs + 1}) + INTERVAL 1 SECOND`
-    : null;
-  if (coarse) {
-    conditions.push(coarse);
-  }
-  if (c.body && row[CORE_ALIAS.body] !== undefined) {
-    conditions.push(`${c.body} = ${quoteString(String(row[CORE_ALIAS.body] ?? ''))}`);
-  }
-  if (c.severity && row[CORE_ALIAS.severity] !== undefined) {
-    conditions.push(`${c.severity} = ${quoteString(String(row[CORE_ALIAS.severity] ?? ''))}`);
-  }
-  if (c.serviceName && row[CORE_ALIAS.serviceName] !== undefined) {
-    conditions.push(`${c.serviceName} = ${quoteString(String(row[CORE_ALIAS.serviceName] ?? ''))}`);
-  }
+  const conditions = detailRowConditions(config, row);
   // index is accepted (not used) to keep this builder's signature interchangeable with
   // buildLogsQuery at call sites — point-match conditions above are raw core columns, never
   // Map-key/JSON-path field references that would need index resolution.
   void index;
+  return conditions ? pointLookup(config, conditions) : '';
+}
 
+function pointLookup(config: SourceConfig, conditions: string[]): string {
   return withSettings(
     [
       `SELECT *`,
-      `FROM ${tbl}`,
+      `FROM ${tableRef(config, config.logsTable)}`,
       `WHERE ${conditions.join(' AND ')}`,
       `LIMIT 1`,
     ],
@@ -555,7 +806,107 @@ export function buildLogDetailQuery(
   );
 }
 
-export type CHIntervalUnit = 'SECOND' | 'MINUTE' | 'HOUR' | 'DAY' | 'WEEK' | 'MONTH' | 'YEAR';
+/**
+ * The detail drawer's lookups for one grid row, cheapest first; the caller runs them in order and
+ * keeps the first that returns a row (see sql/rowId.ts):
+ *
+ *   1. by part id (`_part` + `_part_offset`, + `_shard_num` on a Distributed table) — one granule;
+ *   2. by block id (`_block_number` + `_block_offset` in `_partition_id`) — stable across merges,
+ *      only on tables that store them;
+ *   3. by the 1 ms timestamp window (buildLogDetailQuery) — the lookup used before row ids.
+ *
+ * 1 and 2 also carry the row's content conditions, so a lookup after a merge moved the row finds
+ * nothing (and the next one runs) instead of another row. Empty when none can be built (no row
+ * id, no timestamp mapped): the caller falls back to the whole-page fetch.
+ */
+export function buildLogDetailQueries(config: SourceConfig, row: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const time = detailTimeConditions(config, row);
+  const verify = [...(time ?? []), ...detailContentConditions(config, row)];
+  const id = readRowId(config.rowId, row);
+  if (id) {
+    out.push(
+      pointLookup(config, [
+        ...(id.shard !== undefined ? [`_shard_num = ${id.shard}`] : []),
+        `_part = ${quoteString(id.part)}`,
+        `_part_offset = ${id.offset}`,
+        ...verify,
+      ])
+    );
+    if (id.block) {
+      out.push(
+        pointLookup(config, [
+          `_partition_id = ${quoteString(id.block.partition)}`,
+          `_block_number = ${id.block.number}`,
+          `_block_offset = ${id.block.offset}`,
+          ...verify,
+        ])
+      );
+    }
+  }
+  if (time) {
+    out.push(pointLookup(config, verify));
+  }
+  return out;
+}
+
+/** Most rows one add-column lookup covers; more loaded rows re-run the grid query instead. */
+export const COLUMN_LOOKUP_MAX_ROWS = 1000;
+/** Most distinct data parts one add-column lookup names. */
+const COLUMN_LOOKUP_MAX_PARTS = 100;
+
+/** `part|offset` key of a grid row's id, or null when it has none. */
+export function rowIdKey(config: SourceConfig, row: Record<string, unknown>): string | null {
+  const id = readRowId(config.rowId, row);
+  return id ? `${id.part}|${id.offset}` : null;
+}
+
+/**
+ * Fetches only the given extra columns for rows the grid already loaded, by row id
+ * (`_part` + `_part_offset`): ClickHouse reads just those granules instead of re-running the whole
+ * search. Also selects the row id and the time alias so the caller can check every row is the one
+ * it asked for (a merge between the two queries moves rows). Null when it cannot be built (no row
+ * ids, Distributed table, raw rows without ids, too many rows/parts, nothing to select): the
+ * caller re-runs the grid query.
+ */
+export function buildColumnsByRowIdQuery(
+  config: SourceConfig,
+  columns: SelectedColumn[],
+  rows: Array<Record<string, unknown>>
+): string | null {
+  const extra = extraColumnSelects(columns);
+  if (!config.rowId || config.rowId.shard || extra.length === 0 || extra.length !== columns.length) {
+    return null;
+  }
+  if (rows.length === 0 || rows.length > COLUMN_LOOKUP_MAX_ROWS || !config.columns.timestamp) {
+    return null;
+  }
+  const byPart = new Map<string, string[]>();
+  for (const row of rows) {
+    const id = readRowId(config.rowId, row);
+    if (!id) {
+      return null;
+    }
+    const list = byPart.get(id.part) ?? [];
+    list.push(id.offset);
+    byPart.set(id.part, list);
+  }
+  if (byPart.size > COLUMN_LOOKUP_MAX_PARTS) {
+    return null;
+  }
+  const where = [...byPart].map(([part, offsets]) => `(_part = ${quoteString(part)} AND _part_offset IN (${offsets.join(', ')}))`);
+  return withSettings(
+    [
+      `SELECT ${[...rowIdSelects({ shard: false, block: false }), `${timeExpr(config)} AS ${CORE_ALIAS.timestamp}`, ...extra].join(', ')}`,
+      `FROM ${tableRef(config, config.logsTable)}`,
+      `WHERE ${where.join(' OR ')}`,
+      `LIMIT ${rows.length}`,
+    ],
+    [...queryTimeoutFragments(config), ...configSettingsFragments(config)]
+  );
+}
+
+export type CHIntervalUnit = 'MILLISECOND' | 'SECOND' | 'MINUTE' | 'HOUR' | 'DAY' | 'WEEK' | 'MONTH' | 'YEAR';
 
 export type VolumeBreakdown =
   /** One bar per bucket, no per-series coloring. */
@@ -589,6 +940,22 @@ function volumeQuerySettings(config: SourceConfig): string[] {
   return queryTimeoutFragments(config);
 }
 
+/**
+ * Number of documents matching the search and filters: one cheap `count()`, no bucketing. Used for
+ * data views without a time field (no histogram to take the total from). Empty without a table.
+ */
+export function buildCountQuery(config: SourceConfig, state: LogsQueryState, index?: FieldIndex): string {
+  const conditions = buildWhereConditions(config, state, index);
+  return withSettings(
+    [
+      `SELECT count() AS count`,
+      `FROM ${tableRef(config, config.logsTable)}`,
+      conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : null,
+    ],
+    [...volumeQuerySettings(config), ...configSettingsFragments(config)]
+  );
+}
+
 export interface VolumeQueryOpts {
   /**
    * Fixed bucket width, or `{ macro: true }` to defer bucketing to the CH datasource's
@@ -614,9 +981,18 @@ export function buildVolumeQuery(
   }
   const tbl = tableRef(config, config.logsTable);
   const { interval, breakdown } = opts;
-  const timeExpr = 'macro' in interval
-    ? `$__timeInterval(${c.timestamp})`
-    : `toStartOfInterval(${c.timestamp}, INTERVAL ${interval.value} ${interval.unit})`;
+  const ts = timeExpr(config);
+  // The datasource's $__timeInterval macro splits its argument on commas and counts parentheses,
+  // so a converted time field (e.g. `toDateTime64(toInt64("ts"), 3)`) gets the explicit form —
+  // same rule as Lens's dashboard export (compile.ts).
+  const bucketExpr = 'macro' in interval
+    ? /[(),]/.test(ts)
+      ? `toStartOfInterval(toDateTime(${ts}), INTERVAL $__interval_s second)`
+      : `$__timeInterval(${ts})`
+    : interval.unit === 'MILLISECOND'
+      ? // Sub-second buckets need DateTime64 (a DateTime column has whole seconds only).
+        `toStartOfInterval(toDateTime64(${ts}, 3), INTERVAL ${interval.value} MILLISECOND)`
+      : `toStartOfInterval(${ts}, INTERVAL ${interval.value} ${interval.unit})`;
   const conditions = buildWhereConditions(config, state, index);
   const condSql = conditions.join(' AND ');
 
@@ -626,7 +1002,7 @@ export function buildVolumeQuery(
     // Single series: constant empty-string level so the fold loop stays generic.
     return withSettings(
       [
-        `SELECT ${timeExpr} AS time, '' AS level, count() AS count`,
+        `SELECT ${bucketExpr} AS time, '' AS level, count() AS count`,
         `FROM ${tbl}`,
         whereSql || null,
         `GROUP BY time, level`,
@@ -646,7 +1022,7 @@ export function buildVolumeQuery(
     // real data to show as real data, not something to paper over here.
     return withSettings(
       [
-        `SELECT ${timeExpr} AS time, toString(${breakdown.expr}) AS level, count() AS count`,
+        `SELECT ${bucketExpr} AS time, toString(${breakdown.expr}) AS level, count() AS count`,
         `FROM ${tbl}`,
         whereSql || null,
         `GROUP BY time, level`,
@@ -667,7 +1043,7 @@ export function buildVolumeQuery(
       whereSql ? `  ${whereSql}` : null,
       `  GROUP BY v ORDER BY count() DESC LIMIT ${limit}`,
       `)`,
-      `SELECT ${timeExpr} AS time,`,
+      `SELECT ${bucketExpr} AS time,`,
       `       if(${exprStr} GLOBAL IN (SELECT v FROM top), ${exprStr}, 'Other') AS level,`,
       `       count() AS count`,
       `FROM ${tbl}`,
@@ -695,6 +1071,98 @@ export function resolveVolumeBreakdown(breakdown: BreakdownSel, config: SourceCo
   }
 }
 
+/** How a field-statistics sample is drawn (see buildSampleSource). */
+export type SamplePlan =
+  /** The newest rows (`ORDER BY time DESC LIMIT n`). Exact when fewer than n rows match. */
+  | { kind: 'newest' }
+  /** The time range cut into `slices` equal slices, the newest ~n / slices rows of each. */
+  | { kind: 'sliced'; slices: number }
+  /** ClickHouse `SAMPLE <fraction>` on the table's sampling key (needs SAMPLE BY). */
+  | { kind: 'native'; fraction: number };
+
+export const SAMPLE_SLICES = 10;
+
+/** SAMPLE fraction as a plain decimal literal (never exponent notation), 3 significant digits. */
+export function sampleFractionLiteral(fraction: number): string {
+  const f = Math.min(1, Math.max(1e-9, fraction));
+  return Number(f.toPrecision(3)).toFixed(10).replace(/\.?0+$/, '');
+}
+
+export interface SampleSourceOpts {
+  table: string;
+  /** Select list of the sample (e.g. `toString(x) AS value`). Built by the caller, never user text. */
+  select: string;
+  /** Pre-built WHERE conditions (buildWhereConditions), time range included. */
+  conditions: string[];
+  sampleSize: number;
+  plan?: SamplePlan;
+  /** Indent of the generated lines. */
+  indent?: string;
+}
+
+/**
+ * The SELECT (no outer parentheses) every field-statistics query draws its rows from. All the
+ * stats queries of one request use the same plan, so a summary and its distribution bars describe
+ * the same rows.
+ * - newest (default): `ORDER BY time DESC LIMIT n`; without a time field, `LIMIT n`.
+ * - sliced: the range [$__fromTime, $__toTime] cut into equal slices (bounds are constant
+ *   expressions of the macros, so ClickHouse prunes partitions / granules per slice), newest rows
+ *   of each slice, UNION ALL. Covers the whole range at about the cost of newest-n.
+ * - native: `SAMPLE f` on the sampling key, capped at n rows. No ORDER BY: deterministic for a
+ *   given table state, so the bars query sees the same rows as the summary.
+ */
+export function buildSampleSource(config: SourceConfig, o: SampleSourceOpts): string[] {
+  const ind = o.indent ?? '  ';
+  const tbl = tableRef(config, o.table);
+  const ts = timeExpr(config);
+  const n = Math.max(1, Math.floor(o.sampleSize));
+  const plan = o.plan ?? { kind: 'newest' };
+  const where = (extra: string[]) => {
+    const all = [...o.conditions, ...extra];
+    return all.length > 0 ? `WHERE ${all.join(' AND ')}` : null;
+  };
+  const lines = (l: Array<string | null>) => l.filter((x): x is string => x !== null);
+  if (plan.kind === 'native') {
+    const w = where([]);
+    return lines([`${ind}SELECT ${o.select}`, `${ind}FROM ${tbl} SAMPLE ${sampleFractionLiteral(plan.fraction)}`, w && `${ind}${w}`, `${ind}LIMIT ${n}`]);
+  }
+  if (plan.kind === 'sliced' && ts && plan.slices > 1) {
+    const slices = Math.floor(plan.slices);
+    const per = Math.ceil(n / slices);
+    const from = 'toUnixTimestamp($__fromTime)';
+    const span = '(toUnixTimestamp($__toTime) - toUnixTimestamp($__fromTime))';
+    const edge = (k: number) => `toDateTime(${from} + intDiv(${span} * ${k}, ${slices}))`;
+    const out: string[] = [];
+    for (let k = 0; k < slices; k++) {
+      const extra: string[] = [];
+      if (k > 0) {
+        extra.push(`${ts} >= ${edge(k)}`);
+      }
+      if (k < slices - 1) {
+        extra.push(`${ts} < ${edge(k + 1)}`);
+      }
+      // The slice's own bounds on the coarse (partition) column, so a slice reads only its parts.
+      const prune = pruneBetween(config, k > 0 ? edge(k) : null, k < slices - 1 ? edge(k + 1) : null);
+      if (prune) {
+        extra.push(prune);
+      }
+      const w = where(extra);
+      out.push(
+        ...lines([
+          k > 0 ? `${ind}UNION ALL` : null,
+          `${ind}(SELECT ${o.select}`,
+          `${ind} FROM ${tbl}`,
+          w && `${ind} ${w}`,
+          `${ind} ORDER BY ${ts} DESC LIMIT ${per})`,
+        ])
+      );
+    }
+    return out;
+  }
+  const w = where([]);
+  return lines([`${ind}SELECT ${o.select}`, `${ind}FROM ${tbl}`, w && `${ind}${w}`, ts ? `${ind}ORDER BY ${ts} DESC` : null, `${ind}LIMIT ${n}`]);
+}
+
 export interface FieldTopValuesOpts {
   /** Table to sample from (e.g. config.logsTable). */
   table: string;
@@ -702,6 +1170,8 @@ export interface FieldTopValuesOpts {
   conditions: string[];
   limit?: number;
   sampleSize?: number;
+  /** How the sample is drawn; default: the newest `sampleSize` rows. */
+  plan?: SamplePlan;
 }
 
 export function buildFieldTopValuesQuery(
@@ -710,24 +1180,17 @@ export function buildFieldTopValuesQuery(
   opts: FieldTopValuesOpts
 ): string {
   const { table, conditions, limit = 10, sampleSize = 500 } = opts;
-  const tbl = tableRef(config, table);
-  const tsCol = config.columns.timestamp;
 
-  // Sample the most-recent sampleSize rows then aggregate within the sample.
-  // Keeps query cost O(sampleSize) regardless of table size.
-  // The scalar subquery returns total sampled rows so the UI can show
-  // "Calculated from N records" with real percentages.
-  const condClause = conditions.length > 0 ? `  WHERE ${conditions.join(' AND ')}` : null;
+  // Aggregate within a bounded sample (see buildSampleSource): query cost is O(sampleSize)
+  // regardless of table size. `total` = sampled rows with a value so the UI can show
+  // "Calculated from N records" with real percentages; `ndistinct` = distinct values in the
+  // sample (window over the groups, before LIMIT) for the high-cardinality hint.
   return withSettings(
     [
       `WITH sample AS (`,
-      `  SELECT toString(${sqlExpr}) AS value`,
-      `  FROM ${tbl}`,
-      condClause,
-      tsCol ? `  ORDER BY ${tsCol} DESC` : null,
-      `  LIMIT ${sampleSize}`,
+      ...buildSampleSource(config, { table, select: `toString(${sqlExpr}) AS value`, conditions, sampleSize, plan: opts.plan }),
       `)`,
-      `SELECT value, count() AS count, sum(count()) OVER () AS total`,
+      `SELECT value, count() AS count, sum(count()) OVER () AS total, count() OVER () AS ndistinct`,
       `FROM sample`,
       // notEmpty() alone lets through non-null-but-meaningless stand-ins for "absent" — a JSON
       // path missing from a given row's dynamic structure can stringify to '{}', '[]', or the
@@ -742,31 +1205,239 @@ export function buildFieldTopValuesQuery(
   );
 }
 
-export function buildSurroundingDocsQuery(
-  config: SourceConfig,
-  rowTimestamp: string,
-  n = 25,
-  direction: 'before' | 'after' = 'before'
-): string {
+export interface NumericStatsOpts {
+  table: string;
+  /** Pre-built WHERE conditions (from buildWhereConditions). */
+  conditions: string[];
+  sampleSize: number;
+  plan?: SamplePlan;
+}
+
+/**
+ * Numeric field statistics for the field stats popover (DISC-SIDEBAR-02): over the most recent
+ * `sampleSize` rows, min / median / max / count of numeric values plus a 10-bucket equal-width
+ * distribution, returned as one row (`buckets` = array of 10 counts).
+ *
+ * The sample is read exactly once (aggregated into `vals`), so the summary and the buckets always
+ * describe the same rows even when timestamps tie at the cut-off. The bucket index guards the
+ * division itself (`if(hi > lo, …, 0)` inside floor), so a constant field never reaches a NaN.
+ */
+export function buildNumericStatsQuery(config: SourceConfig, sqlExpr: string, opts: NumericStatsOpts): string {
+  return withSettings(
+    [
+      `SELECT lo, hi, med, n,`,
+      `  arrayMap(i -> arrayCount(x -> least(9, toUInt32(floor(if(hi > lo, (x - lo) / (hi - lo), 0) * 10))) = i, vals), range(10)) AS buckets`,
+      `FROM (`,
+      `  SELECT min(v) AS lo, max(v) AS hi, quantileExact(0.5)(v) AS med, count(v) AS n, groupArray(v) AS vals`,
+      `  FROM (`,
+      ...buildSampleSource(config, {
+        table: opts.table,
+        select: `toFloat64OrNull(toString(${sqlExpr})) AS v`,
+        conditions: opts.conditions,
+        sampleSize: opts.sampleSize,
+        plan: opts.plan,
+        indent: '    ',
+      }),
+      `  )`,
+      `  WHERE v IS NOT NULL`,
+      `)`,
+    ],
+    configSettingsFragments(config)
+  );
+}
+
+/**
+ * A document's position in the surrounding-documents order (DISC-DOC-02): its timestamp in epoch
+ * nanoseconds and a row id (`cityHash64` of the mapped core columns, see contextIdExpr). Both are
+ * decimal digit strings — 64-bit values a JS number can't hold exactly. They come from a URL or a
+ * query result, so they are validated (isContextAnchor) before reaching SQL.
+ */
+export interface ContextAnchor {
+  ns: string;
+  id: string;
+}
+
+const INT64_MAX = '9223372036854775807';
+const UINT64_MAX = '18446744073709551615';
+
+function isDecimalAtMost(s: unknown, max: string): s is string {
+  if (typeof s !== 'string' || !/^(0|[1-9][0-9]*)$/.test(s)) {
+    return false;
+  }
+  return s.length < max.length || (s.length === max.length && s <= max);
+}
+
+/** True for a well-formed anchor: plain decimal digits within Int64 (ns) / UInt64 (id). */
+export function isContextAnchor(a: unknown): a is ContextAnchor {
+  const v = a as ContextAnchor | null;
+  return !!v && isDecimalAtMost(v.ns, INT64_MAX) && isDecimalAtMost(v.id, UINT64_MAX);
+}
+
+/**
+ * Row id that orders documents sharing a timestamp: `cityHash64` over the timestamp and the mapped
+ * body / severity / trace id / service columns (the fields logRowKey compares). Rows equal on all
+ * of these are indistinguishable everywhere in the app anyway. '' when no timestamp is mapped.
+ */
+export function contextIdExpr(config: SourceConfig): string {
   const c = config.columns;
-  // Finding "surrounding" docs is inherently a time-proximity query — meaningless without a
-  // mapped timestamp column, so gate the whole function rather than emit `undefined` into SQL.
   if (!c.timestamp) {
     return '';
   }
-  const tbl = tableRef(config, config.logsTable);
-  const op = direction === 'before' ? '<' : '>';
-  const order = direction === 'before' ? 'DESC' : 'ASC';
+  return `cityHash64(${[c.timestamp, c.body, c.severity, c.traceId, c.serviceName].filter(Boolean).join(', ')})`;
+}
 
+/** Epoch nanoseconds of the mapped timestamp as a string (DateTime and DateTime64 alike). */
+function contextNsExpr(tsCol: string): string {
+  return `toString(toUnixTimestamp64Nano(toDateTime64(${tsCol}, 9)))`;
+}
+
+/** Row-object keys of the anchor values every surrounding-documents row carries. */
+export const CONTEXT_ALIAS = { ns: '__ctxNs', id: '__ctxId' } as const;
+
+/** Upper bound on neighbours fetched per direction. */
+export const MAX_CONTEXT_SIZE = 500;
+
+/**
+ * Resolves a grid row to its ContextAnchor (one point lookup, same match as buildLogDetailQuery).
+ * '' when no timestamp is mapped or the row's timestamp can't be parsed.
+ */
+export function buildContextAnchorLookupQuery(config: SourceConfig, row: Record<string, unknown>): string {
+  const conditions = detailRowConditions(config, row);
+  if (!conditions) {
+    return '';
+  }
+  const tsCol = timeExpr(config);
   return withSettings(
     [
-      `SELECT ${c.timestamp} AS timestamp, ${c.body || "''"} AS body,`,
-      `  ${c.severity || "''"} AS severity, ${c.serviceName || "''"} AS serviceName`,
-      `FROM ${tbl}`,
-      `WHERE ${c.timestamp} ${op} ${quoteString(rowTimestamp)}`,
-      `ORDER BY ${c.timestamp} ${order}`,
-      `LIMIT ${n}`,
+      `SELECT ${contextNsExpr(tsCol)} AS ${CONTEXT_ALIAS.ns}, toString(${contextIdExpr(config)}) AS ${CONTEXT_ALIAS.id}`,
+      `FROM ${tableRef(config, config.logsTable)}`,
+      `WHERE ${conditions.join(' AND ')}`,
+      `LIMIT 1`,
     ],
-    configSettingsFragments(config)
+    [...queryTimeoutFragments(config), ...configSettingsFragments(config)]
+  );
+}
+
+/**
+ * The full row of one document named by its ContextAnchor ("View single document" permalink,
+ * PARITY-GRID): `SELECT *` (plus the converted time under CORE_ALIAS.timestamp, like a hydrated
+ * Discover row) matched on the anchor's timestamp and row id. Both anchor parts are validated
+ * decimal strings (isContextAnchor), so nothing but digits reaches the SQL. '' when no timestamp is
+ * mapped or the anchor is malformed.
+ */
+export function buildDocumentByAnchorQuery(config: SourceConfig, anchor: ContextAnchor): string {
+  const c = config.columns;
+  if (!c.timestamp || !isContextAnchor(anchor)) {
+    return '';
+  }
+  const ts = timeExpr(config);
+  const at = `fromUnixTimestamp64Nano(${anchor.ns})`;
+  const conditions = [`${ts} = ${at}`, `${contextIdExpr(config)} = ${anchor.id}`];
+  const prune = pruneBetween(config, at, at);
+  if (prune) {
+    conditions.push(prune);
+  }
+  const convertedTime = isConvertedTimestamp(config) ? [`${ts} AS ${CORE_ALIAS.timestamp}`] : [];
+  return withSettings(
+    [
+      `SELECT ${['*', ...convertedTime].join(', ')}`,
+      `FROM ${tableRef(config, config.logsTable)}`,
+      `WHERE ${conditions.join(' AND ')}`,
+      `LIMIT 1`,
+    ],
+    [...queryTimeoutFragments(config), ...configSettingsFragments(config)]
+  );
+}
+
+export interface SurroundingDocsOpts {
+  /** 'anchor' fetches the anchor itself; 'newer' / 'older' its neighbours. */
+  direction: 'anchor' | 'newer' | 'older';
+  /** Number of neighbours (ignored for 'anchor'); clamped to 1..MAX_CONTEXT_SIZE. */
+  size: number;
+  /** Grid columns to select (trusted: rebuilt from discovered fields by the caller). */
+  columns: SelectedColumn[];
+  /** Filters for the neighbours; disabled ones are skipped, the anchor ignores them. The search
+   *  query never applies here (spec). */
+  filters: FilterPill[];
+  /**
+   * Half-width in seconds of the time window searched on the far side of the anchor (PERF-QUERIES #6):
+   * bounds both the timestamp and the partition column so ClickHouse reads a few granules instead of
+   * every part. Omitted = unbounded (the last step of CONTEXT_WINDOWS_SEC). Positive integers only.
+   */
+  windowSec?: number;
+}
+
+/** Widening ladder for surrounding documents: retry with the next window while too few rows came back. */
+export const CONTEXT_WINDOWS_SEC: Array<number | undefined> = [60, 3600, 86400, 30 * 86400, undefined];
+
+/**
+ * Surrounding documents (DISC-DOC-02): Kibana's two `search_after` searches around the anchor's
+ * sort values, here a tuple comparison on (timestamp, row id). Newer rows are read ascending and
+ * older rows descending, `size` each, so documents sharing the anchor's timestamp are split
+ * deterministically by row id. Not bound to the time picker. The plain timestamp bound (and the
+ * coarse partition bound) lets ClickHouse prune parts; the tuple comparison does the exact cut.
+ * '' when no timestamp is mapped or the anchor is malformed.
+ */
+export function buildSurroundingDocsQuery(
+  config: SourceConfig,
+  anchor: ContextAnchor,
+  opts: SurroundingDocsOpts,
+  index?: FieldIndex
+): string {
+  const c = config.columns;
+  if (!c.timestamp || !isContextAnchor(anchor)) {
+    return '';
+  }
+  const ts = timeExpr(config);
+  const at = `fromUnixTimestamp64Nano(${anchor.ns})`;
+  const idExpr = contextIdExpr(config);
+  const prune = pruneBetween(config, opts.direction === 'older' ? null : at, opts.direction === 'newer' ? null : at);
+  const conditions: string[] = [];
+  let order: string | null = null;
+  let limit = 1;
+  if (opts.direction === 'anchor') {
+    conditions.push(`${ts} = ${at}`, `${idExpr} = ${anchor.id}`);
+    if (prune) {
+      conditions.push(prune);
+    }
+  } else {
+    const newer = opts.direction === 'newer';
+    const cmp = newer ? '>' : '<';
+    conditions.push(`${ts} ${cmp}= ${at}`, `(${ts}, ${idExpr}) ${cmp} (${at}, ${anchor.id})`);
+    if (prune) {
+      conditions.push(prune);
+    }
+    const w = opts.windowSec;
+    if (typeof w === 'number' && Number.isInteger(w) && w > 0) {
+      conditions.push(newer ? `${ts} <= ${at} + INTERVAL ${w} SECOND` : `${ts} >= ${at} - INTERVAL ${w} SECOND`);
+      if (prune) {
+        const p = c.partitionTimestamp;
+        const far = w + (config.pruneWidenSeconds ?? 1);
+        conditions.push(newer ? `${p} <= ${at} + INTERVAL ${far} SECOND` : `${p} >= ${at} - INTERVAL ${far} SECOND`);
+      }
+    }
+    const dir = newer ? 'ASC' : 'DESC';
+    order = `ORDER BY ${ts} ${dir}, ${idExpr} ${dir}`;
+    limit = Math.min(MAX_CONTEXT_SIZE, Math.max(1, Math.floor(opts.size) || 1));
+  }
+  // Like Kibana, the anchor is fetched by its id alone: filters only narrow the neighbours.
+  if (opts.direction !== 'anchor') {
+    conditions.push(...buildFilterConditions(opts.filters, config, index));
+  }
+  const extraSelect = extraColumnSelects(opts.columns);
+  return withSettings(
+    [
+      `SELECT ${[
+        ...buildCoreSelectAliases(config),
+        ...extraSelect,
+        `${contextNsExpr(ts)} AS ${CONTEXT_ALIAS.ns}`,
+        `toString(${idExpr}) AS ${CONTEXT_ALIAS.id}`,
+      ].join(', ')}`,
+      `FROM ${tableRef(config, config.logsTable)}`,
+      `WHERE ${conditions.join(' AND ')}`,
+      order,
+      `LIMIT ${limit}`,
+    ],
+    [...queryTimeoutFragments(config), ...configSettingsFragments(config)]
   );
 }

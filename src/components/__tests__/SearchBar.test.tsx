@@ -113,3 +113,176 @@ describe('SearchBar — Map dot-drilldown', () => {
     expect(loadMapKeys).toHaveBeenCalledTimes(1); // still just the one fetch
   });
 });
+
+describe('SearchBar — closing on submit (round 3 #20)', () => {
+  const level: FieldModel = {
+    id: 'col:SeverityText',
+    name: 'SeverityText',
+    displayName: 'SeverityText',
+    sqlExpr: 'SeverityText',
+    type: 'string',
+    source: 'column',
+  };
+
+  it('Enter closes the suggestions and a value fetch still in flight does not reopen them', async () => {
+    jest.useFakeTimers();
+    try {
+      const onSearch = jest.fn();
+      const loadValues = jest.fn(async () => [{ value: 'error', count: 23 }]);
+      render(
+        <FieldsContext.Provider value={{ fields: [level], loading: false, error: null, refresh: () => {} }}>
+          <SearchBar
+            value=""
+            onChange={() => {}}
+            onSearch={onSearch}
+            loadValues={loadValues as never}
+            loadMapKeys={async () => ({ keys: [], total: 0 })}
+          />
+        </FieldsContext.Provider>
+      );
+      const input = screen.getByPlaceholderText(/filter logs with kql/i) as HTMLInputElement;
+      fireEvent.focus(input);
+      typeAtEnd(input, 'SeverityText:error');
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(onSearch).toHaveBeenCalled();
+      // The debounced value fetch would have fired 250 ms after the last keystroke.
+      await act(async () => {
+        jest.advanceTimersByTime(500);
+        await Promise.resolve();
+      });
+      expect(loadValues).not.toHaveBeenCalled();
+      expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('SearchBar — bracket and quote pairing (round 12 #1)', () => {
+  /** Places the caret (or a selection), then presses `key` the way a user would. */
+  function press(input: HTMLInputElement, key: string, start: number, end = start) {
+    input.focus();
+    input.setSelectionRange(start, end);
+    fireEvent.keyDown(input, { key });
+  }
+
+  it.each([
+    ['(', '()'],
+    ['[', '[]'],
+    ['{', '{}'],
+    ['"', '""'],
+  ])('typing %s inserts the pair', async (key, expected) => {
+    const { input } = renderBar(async () => ({ keys: [], total: 0 }));
+    press(input, key, 0);
+    await waitFor(() => expect(input.value).toBe(expected));
+  });
+
+  it('wraps a selection', async () => {
+    const { input } = renderBar(async () => ({ keys: [], total: 0 }), 'a or b');
+    press(input, '(', 0, 6);
+    await waitFor(() => expect(input.value).toBe('(a or b)'));
+  });
+
+  it('typing the closer before an identical closer steps over it', async () => {
+    const { input } = renderBar(async () => ({ keys: [], total: 0 }), 'x:(a)');
+    press(input, ')', 4);
+    await waitFor(() => expect(input.selectionStart).toBe(5));
+    expect(input.value).toBe('x:(a)');
+  });
+
+  it('a closing quote steps over the auto-paired one', async () => {
+    const { input } = renderBar(async () => ({ keys: [], total: 0 }), 'x:"ab"');
+    press(input, '"', 5);
+    await waitFor(() => expect(input.selectionStart).toBe(6));
+    expect(input.value).toBe('x:"ab"');
+  });
+
+  it('Backspace inside an empty pair removes both', async () => {
+    const { input } = renderBar(async () => ({ keys: [], total: 0 }), 'x:()');
+    press(input, 'Backspace', 3);
+    await waitFor(() => expect(input.value).toBe('x:'));
+  });
+
+  it('a bracket pairs before a word (Kibana), a quote does not pair before a word or inside one', async () => {
+    const { input } = renderBar(async () => ({ keys: [], total: 0 }), 'abc');
+    press(input, '"', 0);
+    press(input, '"', 2);
+    expect(input.value).toBe('abc');
+    press(input, '(', 0);
+    await waitFor(() => expect(input.value).toBe('()abc'));
+  });
+});
+
+describe('SearchBar — keyboard and history (Kibana 9.5.6 parity)', () => {
+  const a: FieldModel = { id: 'col:Alpha', name: 'Alpha', displayName: 'Alpha', sqlExpr: 'Alpha', type: 'string', source: 'column' };
+  const b: FieldModel = { id: 'col:Beta', name: 'Beta', displayName: 'Beta', sqlExpr: 'Beta', type: 'string', source: 'column' };
+  function mount(initial = '') {
+    const onSearch = jest.fn();
+    render(
+      <FieldsContext.Provider value={{ fields: [a, b], loading: false, error: null, refresh: () => {} }}>
+        <SearchBar value={initial} onChange={() => {}} onSearch={onSearch} loadValues={async () => []} loadMapKeys={async () => ({ keys: [], total: 0 })} />
+      </FieldsContext.Provider>
+    );
+    const input = screen.getByPlaceholderText(/filter logs with kql/i) as HTMLInputElement;
+    fireEvent.focus(input);
+    return { input, onSearch };
+  }
+  const selected = () => screen.getAllByRole('option').findIndex((o) => o.getAttribute('aria-selected') === 'true');
+
+  beforeEach(() => window.localStorage.clear());
+
+  it('ArrowDown wraps from the last row to the first, ArrowUp from the first to the last', async () => {
+    const { input } = mount();
+    await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(2));
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(selected()).toBe(1);
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(selected()).toBe(0);
+    fireEvent.keyDown(input, { key: 'ArrowUp' });
+    expect(selected()).toBe(1);
+  });
+
+  it('ArrowUp with nothing highlighted is left to the input (caret move)', async () => {
+    const { input } = mount();
+    await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(2));
+    expect(fireEvent.keyDown(input, { key: 'ArrowUp' })).toBe(true);
+    expect(selected()).toBe(-1);
+  });
+
+  it('ArrowDown on a closed list does not reopen it', async () => {
+    const { input } = mount();
+    await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(2));
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+  });
+
+  it('Tab does not accept the highlighted row: it closes the list and keeps the text', async () => {
+    const { input } = mount();
+    await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(2));
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(fireEvent.keyDown(input, { key: 'Tab' })).toBe(true);
+    expect(input.value).toBe('');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+  });
+
+  it('submitted queries come back as recent searches after the suggestions; accepting one fills the bar without running it', async () => {
+    const first = mount();
+    typeAtEnd(first.input, 'Alpha:x');
+    fireEvent.keyDown(first.input, { key: 'Enter' });
+    expect(first.onSearch).toHaveBeenCalledTimes(1);
+
+    typeAtEnd(first.input, 'Alph');
+    await waitFor(() => expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(
+      expect.arrayContaining([expect.stringContaining('Alpha:x')])
+    ));
+    const opts = screen.getAllByRole('option');
+    expect(opts[opts.length - 1].textContent).toContain('Alpha:x');
+    fireEvent.mouseDown(opts[opts.length - 1]);
+    await waitFor(() => expect(first.input.value).toBe('Alpha:x'));
+    expect(first.onSearch).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+  });
+});

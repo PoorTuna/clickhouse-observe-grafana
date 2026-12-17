@@ -10,6 +10,1115 @@ Versions track the plugin's release history. `Unreleased` collects commits not y
 
 ---
 
+## [0.89.0] — 2026-12-17
+
+- APM: stored annotations on the service overview (Grafana annotations API): add a time or range with text and tags, shown in orange beside the version markers; authors and Admins edit or delete. Full APM e2e green on 0.88.0.
+
+---
+
+## [0.88.0] — 2026-12-17
+
+APM: the last Kibana-parity gaps (a static audit of 167 Kibana APM behaviours finds 145 done; the rest are open product decisions or deliberate deviations).
+
+- Baseline deviation replaces Kibana's ML anomaly detection: an inventory Health column, map node rings, an optional expected band on the overview charts, and a "Baseline deviation" alert rule. Each service's latency, throughput and failure rate are compared with the same hours on previous days (median and MAD); levels warning, minor, major, critical.
+- Service groups: saved KQL scopes with their own cards; opening one scopes the inventory and the service map. Editing is Admin-only.
+- Custom links: URL templates with {{service.name}}, {{trace.id}} and other placeholders, set in the plugin settings, shown in the Investigate menu.
+- Header Alerts menu and settings menu on the global pages; rule investigation guide and related dashboards; a service Dashboards tab (dashboards tagged with the service).
+- Search: span.destination.service.resource suggests and filters destinations on every APM page; the log pattern filter is kept in the URL; partial-bucket warnings on every chart that ends now.
+- Service map: hide a node or its dependencies, a "Missing connections?" diagnostic, mini charts in popovers, Copy link.
+- Fixes: row Actions menus stayed open only for a moment; waterfall failure badge and View error no longer clip; one time range across APM, Discover and Visualize; charts say Loading instead of "No data" while queries run.
+
+---
+
+## [0.87.0] — 2026-12-17
+
+APM: a Kibana-APM replacement on OpenTelemetry data in ClickHouse (Services, Traces, Dependencies, Databases, Service map), brought to Kibana parity and tuned against HyperDX on the same data.
+
+- Services: inventory with health, sparklines, comparison deltas (Day / Week before), active-alert column, name search, row Actions menu (open, Discover, logs, create a prefilled rule, show in map). One row per service, typed by its busiest transaction type.
+- Service page: Overview charts with a shared crosshair and dashed comparison, errors and dependencies tables, a mini service map, instances; Transactions, Dependencies, Errors, Metrics (runtime, database, messaging, SDK health), Infrastructure, Logs and Alerts tabs. Header badges for language, SDK, container, host and instances.
+- Traces: trace list with sparklines, waterfall with critical path, async-span markers, span flyout (overview, attributes, events and links, logs, formatted SQL) and an Investigate menu (trace, container, pod and host logs; instance metrics; map; Discover).
+- Databases: queries grouped by normalised statement with latency, calls and failures, the traces behind each, and links into Discover.
+- Service map: draggable React Flow map with focus and hops, filters (kind, health, alerts, services, name), Max visible, sampling, popovers with latency percentiles, CPU and memory.
+- Alerts: latency, failed-rate and error-count rules on Grafana Alerting with KQL filter, group-by, tags, a preview chart, active and recovered alerts with details.
+- Performance: ranges over 3 hours use a probe mode (destinations learned from short windows, volumes counted on key columns): 24-hour pages load in 0.2–3.8 s instead of 6–28 s. Numbers above 3 hours are approximate and marked.
+- Discover and Visualize: the time range carries over from APM (the range last used in the tab); logs link to their trace in APM, with a trace summary in the log flyout; inbound span ids filter Discover.
+- Fixes: panels say Loading until their first answer, the "Still running" chip stops when queries finish, waterfall labels no longer run over span names, and many smaller layout and data fixes.
+
+---
+
+## [0.86.1] — 2026-12-14
+
+- Saving from Visualize and Discover follows Grafana's dashboard and folder permissions instead of the org role. A Viewer who has Editor permission on a dashboard or folder can now save there. Before, every save was blocked for them.
+- The save dialogs list only dashboards you can edit. A new dashboard or library panel goes to a folder you choose from the folders you can edit; the top level is offered only to Editors and Admins.
+- Save and return checks the dashboard's own permission. A view-only dashboard disables it and suggests Save as new.
+- Every disabled save button explains why on hover: no chart yet, a query error, no edit permission, no dashboard picked, a missing title, and so on.
+- The Existing / New destination options are now really disabled when you can't use them. Grafana's radio group ignored the per-option flag.
+
+---
+
+## [0.86.0] — 2026-12-13
+
+- Pinning a field no longer overlaps the hover buttons or shifts the row: the pin has its own fixed slot at the row's right edge.
+- Pinning or unpinning with the mouse keeps the row in place until the pointer leaves it; keyboard pinning moves the row and keeps focus on it.
+- Pinned fields are listed in the order they were pinned; Pin / Unpin is also in the field popover.
+- Fields pinned by an admin (data view `popularFields`) are listed first and locked.
+- Unpinning a field that was also auto-promoted by usage now removes it from Popular for the session.
+- Data view editor (Advanced > "Popular fields"): admins pick a fixed, ordered list of fields that Discover always lists first in "Popular fields" for everyone using the view. Saved as `popularFields` in the data view (personal and shared/provisioned).
+- Discover: the Document column is on by default, as the last column after Time, Level, Service, Message (and any pinned columns). Adding fields keeps it (new fields are placed before it); remove it from the header menu or the field list. A link / saved search whose columns omit Document shows none; the default layout adds no `cols` to the URL.
+- Field list: "Document" entry at the top of Selected fields while shown, top of Available fields otherwise, with "Add Document as column" / "Remove Document column" buttons. Header menu "Add Document column" stays (offered only when absent).
+- Expand row: a row loaded with `*` opens the detail drawer instantly from the loaded data (no row-id lookup, no page fetch). Rows without full columns (Document removed, then reloaded) use the existing lookups.
+- CSV export and "Add to dashboard" table ignore the virtual Document column.
+
+---
+
+## [0.85.0] — 2026-12-13
+
+- Discover field list: every field row has an "Add to popular fields" / "Remove from popular fields" action (pin icon, shown on hover/focus). Pinned fields are listed first under Popular fields with a pin mark, are remembered per browser and table, and do not count against the automatic top-5 cap.
+- Discover: new "Document" column (Kibana's Document / _source column). Header menu "Add Document column" adds it; it shows every non-empty field of the row as `field:` badge plus value, objects/maps as JSON, long values cut at 200 chars, search matches highlighted, internal `__` aliases hidden. It is removable and survives URL/storage round trips (sanitizeColumns treats it as a trusted virtual column).
+- A data view with no mapped columns shows the Document column instead of the old "Summary" column.
+- Discover histogram: after a brush, bar click or range change the chart immediately shows the new range (axis, ticks, loading dim) with no old bars; the new buckets replace it when the query returns, even on very large tables.
+- Discover histogram: after a brush or a bar click the x axis is exactly the new time range (edge buckets clipped to it, like Kibana), re-bucketed for the new range.
+- Discover histogram: a brush or bar click adds a browser history entry; Back returns to the previous range.
+- Field popover and Field statistics tab: the 5,000-record sample now covers the whole time range instead of the newest rows (a 7-day range on a big table used to show only the last seconds).
+- Footer says how it was computed: "Calculated from 5,000 sample records across the time range."
+- Date fields: count and earliest / latest are exact over all matching records ("Calculated from N records."), no sampling.
+- High-cardinality hint when most sampled values are unique (top values of a sample are not meaningful); "Scan full range" stays the exact path.
+- Tables with a sampling key (SAMPLE BY) use native `SAMPLE <fraction>`.
+- Adding a column in Discover no longer re-runs the search: only the new column is read, for the rows already loaded, by row id (`_part` + `_part_offset`). Removing or reordering columns runs no query. Raw SQL, tables without row ids, Distributed tables, the Document column, more than 1000 loaded rows, or a row moved by a background merge fall back to the full query.
+- The "refreshing" dim of the results pane starts after 400 ms, so fast re-runs do not pulse the grid and histogram.
+- Discover no longer flashes a full-screen spinner when a field is added or the sort, query or time range changes: the grid and histogram stay on screen, dimmed, under the thin progress bar.
+- KQL bar: recent searches are listed after the suggestions (newest first, substring match, accept fills the bar without running).
+- KQL bar: ArrowDown/ArrowUp wrap; ArrowUp with nothing highlighted moves the caret; ArrowDown on a closed list no longer reopens it; Tab no longer accepts (closes the list, focus moves on) as in Kibana.
+- KQL bar: field lists are no longer cut at 12 rows (scrolls); the `not` row is gone (Kibana never offers it).
+- KQL bar: after `field ` the list is operators (Kibana order `: <= >= < > :*`) then and/or; a stray word after a value suggests nothing.
+- KQL bar: `(` `[` `"` auto-pair (typing the closer steps over it, Backspace in an empty pair removes both, a selection gets wrapped), and suggestions work inside value lists `field:( … )`, ranges and phrases; mapped against Kibana 9.5 in docs/spec/kql-interactions.md.
+- KQL bar: `{` pairs like `( [ "`; brackets pair even right before a word.
+
+---
+
+## [0.84.0] — 2026-12-08
+
+- Discover: Expand row fetches the document by its ClickHouse row id instead of scanning a 1 ms timestamp window. The grid query also selects `_part` + `_part_offset` (plus `_shard_num` on Distributed tables, and the merge-stable `_block_number` + `_block_offset` when the table has `enable_block_number_column` / `enable_block_offset_column`), and the lookup reads one granule: on a 50M-row table, 8,192 rows read instead of 10M (about 1/100 of the bytes). Each id lookup also checks the row's timestamp/body/severity/service, so after a background merge moves the row it finds nothing and falls back to the block id, then the timestamp lookup. Views and non-MergeTree tables keep the timestamp lookup. The table engine is read once from `system.tables` and remembered per browser.
+
+## [0.83.1] — 2026-12-03
+
+- Create/Edit data view: a table with no Date/DateTime column defaults its time field to "No time field", so the view can be saved right away (still changeable). Tables that have one keep the explicit choice; Save stays disabled until a time field or "No time field" is picked.
+
+## [0.83.0] — 2026-12-03
+
+- Discover: the document panel shows the grid's values immediately and fills in the rest of the row as it loads (skeleton rows and a "Loading remaining fields…" status) instead of a blocking spinner.
+- Discover: the expand-row (and compare) column is pinned at the left of the grid, so the Expand button is never scrolled out of view or covered, at any width.
+- Create/Edit data view: a "Data view type" segmented control (Logs (OTel) / Traces (OTel) / Generic). Logs/Traces prefill the default table (otel_logs / otel_traces), time, message, level, service, trace and attribute columns; Traces maps SpanName as the message ("Span name field"), StatusCode as level, and pins SpanId, ParentSpanId, Duration. Generic assumes nothing. A gentle warning lists preset columns the chosen table lacks (never blocks saving). Replaces the "apply OTel preset" checkbox.
+- Discover: after switching data view, the Fields sidebar shows "Loading fields…" instead of the previous view's fields, and the table shows its loading state instead of the previous view's rows.
+- Discover: the Documents / Field statistics view is remembered per session tab (URL param `rt=stats`, kept in the stored tab) and restored on tab switch and reload.
+- Filter builder: an integer field rejects decimal, negative-for-unsigned, out-of-range and non-numeric values (is / is not / is one of / ranges) with an inline error; the Add/Update button stays disabled.
+- Filters on integer fields from URL, saved state or KQL no longer fail the query: a decimal compiles to `toFloat64(col) IN (1.5)`, a non-number matches nothing, decimal range bounds compare as Float64.
+- The "Still running" chip moved to the left, sits under toolbar menus and ignores clicks (only its Cancel button is clickable), so it can no longer block Refresh.
+- Visualize: Save / Save and return are enabled as soon as the fields the chart uses are known. A chart on a Map key no longer waits for the key sample (before, the key was dropped from the in-memory chart until the sample arrived, so an early save lost the breakdown). A JSON path is resolved from the column type (declared paths) or one bounded single-path type lookup; each JSON column's complete path list is also published as soon as it lands.
+- Field statistics: numeric distribution is a proper histogram: nice bar edges (1 / 2 / 2.5 / 5 x 10^k, about 6-15
+  bars), integer fields get integer bars (one per value for small ranges), a long tail is clipped at the 99th / 1st
+  percentile into an open-ended "< x" / ">= y" bar, exact counts, count axis, value ticks, a tooltip per bar,
+  and a single value / no values say so instead of drawing one bar.
+- Field statistics: numeric summary shows the average next to min / median / max.
+- Field statistics: per-field "Accurate distribution" in the expanded row re-runs only that field over every
+  document of the time range (budgeted scan, progress, Cancel, "Back to sample"); the row says "Sampled: N
+  documents" or "Accurate: Scanned N records..." and gets an "all docs" tag.
+- Fields: the list is usable as soon as the columns and each JSON column's sample paths are in; the slow whole-table path lists and Map keys enrich it in the background. The sidebar and the breakdown picker show "Loading more fields…" until then.
+- Field snapshots: compact storage (JSON paths as tuples, ~5x smaller), per-table cap 1M chars, 2M chars in total; wide tables (thousands of paths) now get the instant field list on revisit. Older snapshots still load.
+- Field discovery queries use more threads (`max_threads = 8`) and a memory guard on the samples; a server that refuses the settings (readonly profile) gets the same query without them.
+- Very large tables (2M+ rows) whose JSON paths overflow `max_dynamic_paths` read their path list from a 5000-row sample instead of scanning all shared data; the sidebar says so and offers "Scan all fields". A path typed as `<JSON column>.<path>` into a query or filter resolves even when it is not listed.
+
+---
+
+## [0.82.0] — 2026-11-29
+
+- Dashboards in edit mode: "Edit panel in Visualize" in the command palette (Ctrl+K). With a panel open in edit (or view), it opens that panel in Visualize with "Save and return"; otherwise it opens Visualize with the dashboard's panel picker. Grafana does not show plugin items in the panel menu while editing.
+- Data views get a custom name: the Name field is first in the create / edit dialog; left empty, the view is named after its table.
+- Faster field loading: JSON paths and Map keys load in parallel. JSON paths show from a sample first, then the full list. Map keys read only the keys subcolumn. The last field list of each table is kept in the browser and shown at once on the next visit while the fresh one loads.
+- Map keys are listed and labelled like JSON paths (`Attributes.http.method`), under their column in the field list. A map with keys hides its own container entry unless it is a selected column.
+
+---
+
+## [0.81.0] — 2026-11-25
+
+- Discover: the histogram is hidden when nothing matches. A histogram query that failed or was cancelled says so with Retry instead of "No events", and the timeout message shows the view's own limit.
+- Shared data views are made with the same dialog as personal ones: tuple elements and JSON paths in every mapping, pinned columns, database / table lists, query settings. The timeout field can be cleared and retyped.
+- Fixed: tuple elements with quoted names (`service.name`) were listed as `resource.1`.
+- Fixed: editing a data view could lose its pinned columns while fields were loading; one malformed personal view hid all of them.
+- Fixed: the "data view isn't available in this browser" notice took half of the Discover page; opening such a link no longer replaces the viewer's remembered data view.
+- The partition / index time column is always inferred and no longer asked for. Plain `Date` columns are detected, and the bounds are widened by the column's granularity: a hand-set `Date` column silently dropped rows.
+- Visualize: the Quick function / Formula toggle no longer stretches over the panel.
+
+---
+
+## [0.80.0] — 2026-11-23
+
+- Discover: opening a document keeps the field list open, and the document panel pushes the histogram and grid aside instead of covering them (as Kibana). On pages up to 1100 px wide, or expanded, it still goes over them.
+- Discover: click any cell to expand its value (click again to close). Cells show a pointer and a tint; a cut-off value shows "Click to expand" on hover. Selecting text and the cell's buttons do not expand.
+- Discover: Ctrl+F (or the search icon) finds text in a document's JSON and in an expanded cell value: next / previous (Enter, Shift+Enter, F3), match count, match case, whole word, regular expression. Folded JSON is unfolded.
+- Fixed: the expanded cell popover did not take keyboard focus when opened with the mouse.
+- Inspect SQL shows every query as it was executed (each time window the document search tried, loaded pages, the histogram), with real values, and Copy copies exactly that. Same in the Inspect drawer and the Visualize Inspector (raw SQL mode, running and failed queries too).
+- Fixed: JSON keys with `:` (or other punctuation) were shown as SQL (`P."a:b".:String`) in filter pills and cell actions, and picked suggestions inserted `:`. Names are shown as in the field list; suggestions insert `a\:b`.
+- Configuration: "Edit in Visualize links" finds ClickHouse panels without the link and adds it to the dashboards you tick (as a new dashboard version).
+- Fixed (data loss): saving to a dashboard that uses Grafana's newer layouts (tabs, auto grid) would have flattened it; Save and return, Add to dashboard and the link tool now refuse with a message.
+- Fixed: filtering on a JSON path holding a list of objects, or values of several types, failed with a ClickHouse error (pills, is one of, search bar). Such paths compare as text, lists with their JSON; Filter for on a list cell matches the whole list.
+- Visualize data audit (docs/dev/audit/): wrong data. Results over the row limit (now 50,000) are flagged in the chart and Inspector, never drawn as 0; Top values at most 1000. A date histogram as breakdown gives one series per date. A record counts in every range it fits. Equal labels no longer overwrite each other. Number intervals are exact (decimals, big numbers, inf). Top values rank by what the metric draws (filter, reduced range, time shift); ties are stable. A Map key a record lacks is missing, not an empty value (also Discover's empty-value filters). Filters and ranges without records show 0. Median / percentile estimates are noted.
+- Visualize: day, week, month and year buckets start in the chosen time zone (DST included); per-unit values use the real month / day length; very fine intervals are widened instead of hiding gaps; Date columns work with Auto.
+- Visualize: bars stay at their true time with Include empty rows off; a log axis is never stacked; pies with negative values say so; gauges write min and max; small numbers are no longer rounded to 0; long labels end with an ellipsis; empty values are "(empty)" everywhere; NaN-only charts say so.
+- Saved panels match Visualize better: start at 0, heat map cells on their buckets (negatives included), several metrics with a breakdown, every pie / Stat value (not 25), bars over their bucket, stacking, typed interval, zone and dropped partial intervals kept, table colours per column, no extra tile for a maximum. Panels saved earlier change when saved again.
+- Visualize has session tabs that work as Discover's (add, rename, duplicate, reorder, close, recently closed). A link opens in its own tab when the current one holds a chart; a dashboard panel's tab is named after it and closes on Cancel / Save and return. The side menu reopens the active tab's chart (an empty tab follows the last search).
+- Fixed: a Visualize panel edited in Grafana's own editor could not be edited in Visualize. Grafana hides plugin menu items while a dashboard is in edit mode, so panels saved from Visualize now also carry an "Edit in Visualize" panel link, which stays. If the query or chart type was edited, Visualize reads the panel as it is now; what cannot be converted opens on the saved chart. Save and return warns when it would drop edits made in Grafana.
+
+---
+
+## [0.79.0] — 2026-11-23
+
+- Fixed: switching data views could run queries with the previous view's auto-detected time column or fields ("Unknown identifier"), and its errors stayed on screen. Discovery is now tied to its table; errors, rows and unfinished search text are reset on a switch.
+- Discover keeps filters across a data view switch: struck through and not applied on the new view, applied again on their own view, removed only by the user.
+- Visualize: the last metric (vertical axis) can be removed; the workspace is empty until a metric is added, other dimensions stay.
+- Fixed: search text typed before the field list loads gets suggestions once it does; the Discover pager wraps in a narrow pane instead of squeezing out the table.
+- Replacing a dashboard panel fails safe: a panel not made in Visualize always warns unless it is known to convert fully.
+- Visualize: the panel menu's "Edit in Visualize" is on every saved dashboard panel. Panels not made in Visualize are converted when Visualize opens (the link carries only the dashboard, panel and time, no SQL): raw-SQL and builder targets of the ClickHouse data source (one SELECT from one table: date buckets, top values, count / unique / sum / avg / min / max / median / percentile / standard deviation, GROUP BY, ORDER BY, LIMIT, simple AND conditions as filter pills), and panels exported from Discover (volume histogram). Chart type, unit, decimals, legend and gauge range carry over.
+- Visualize: when a panel is not fully converted, a short note says so and offers the original query (read only, copyable). Joins, subqueries, CTEs, UNION, window functions, HAVING, OR, template variables, several queries, other data sources and other panel types give an empty chart with the reason.
+- Visualize: any Save and return of a panel that was not fully converted (or could not be) first asks "Replace the original panel?", listing what would be lost, with "Save as new panel" (adds to the same dashboard, original untouched; primary), "Replace anyway" (version lock kept) and Cancel. Fully converted panels still save in one click. Opening a panel never changes the dashboard.
+- Visualize: new "Open panel" action (next to Share / Save): pick a dashboard and a panel (rows included, with type; panels that cannot be converted are marked and say why).
+- Dashboards in the newer v2 schema give a clear message instead of an error.
+- Fixed: Visualize "Add layer" opened its menu at the far right of the dimensions panel instead of under the button. It and the layer actions menu now use Grafana's Dropdown + Menu (floating placement, flips near edges, Escape / outside click close, focus returns to the button).
+- Fixed: the chart type list could run past the right edge or bottom of the window when the dimensions panel is narrow or the window is small; it now stays inside and its list scrolls.
+- Fixed: the legend actions menu on Visualize charts now closes on a click outside it.
+- Fixed: the data view picker and Saved searches menus now close on Escape.
+- Security: dependencies updated to the latest compatible releases (all published at least 2 weeks ago); transitive advisories fixed in the lockfile and with scoped `overrides` (dompurify, js-cookie, moment, uuid, basic-ftp). Nothing flagged ships in `dist/module.js` except `react-router-dom` (see below).
+- Security: matched-term highlighting no longer backtracks on a hostile shared-link query (many `*` wildcards) and scans at most 5000 characters per cell.
+- Security: the remembered trace-view lookup ignores inherited keys (`constructor`, `__proto__`) and non-object storage values.
+- CI/dev: release workflow uses `npm ci`, no persisted checkout credentials and no `${{ }}` expansion inside shell; `cp-update` gets `contents: read`; dev docker-compose publishes ClickHouse, Ollama and OTLP ports on 127.0.0.1 only.
+- The time picker's "Change time settings" now works: the time zone and fiscal year start month you pick apply to every time shown in Discover and Visualize (grid, detail drawer, compare and surrounding documents, histogram axis / tooltip / caption / bucket menu, chart axes, tooltips, annotations, inspector). The default is Grafana's own preference; "Default" in the picker goes back to it. The choice is kept per browser.
+- Relative ranges with rounding (`now/d`, Today, Yesterday, This week, fiscal ranges, shorthand `td`/`yd`/`tw`) resolve in the chosen zone and fiscal month, including from URLs, saved searches and saved queries; changing the zone re-resolves a relative range on screen. Absolute ranges keep the same instants.
+- The query request carries the chosen zone.
+- Fixed: hovering or drop-targeting a Discover table column header no longer shows scrolled rows through it (tint is an image layer over the opaque header; header now sits above row cell toolbars).
+- Added: the histogram height is adjustable by a drag handle at its bottom edge (arrow keys, Home/End, double-click resets to 104); remembered per browser, never taller than ~60% of the window.
+- Removed: the Language (KQL / Lucene) group from the query menu; Lucene is not implemented.
+- Changed: Discover tabs are larger and shrink as more open, like browser tabs; the strip scrolls only when all tabs are at minimum width, and the active tab is scrolled into view.
+- Changed: tab reordering uses pointer drag: grab anywhere on a tab, drop anywhere (also past the ends), neighbours move aside live, Escape cancels.
+
+---
+
+## [0.78.1] — 2026-11-22
+
+- Replaced hard-coded px paddings/gaps with theme tokens in Emotion blocks:
+  LogsExplorer rail button padding, SearchBar item badge padding, XyChart color-grid gap,
+  PieChart legend item padding, VolumeHistogram legend row padding.
+- Map/JSON fields (and their keys/paths) show a Map/JSON marker in place of the type icon, left of the name, in the
+  Discover sidebar and the Visualize field list; the right-side badge (covered by the filter buttons) is gone.
+- Visualize dimension editor: fields scroll in their own area; the Remove/Close footer no longer overlaps the aggregation options.
+- Discover and Visualize share one header (data view, Schema, Add filter, search, Explore-in-other-app, time controls,
+  action row) at identical positions, so switching pages doesn't move anything. Visualize gained Discover's page padding
+  and a refresh-interval picker.
+- Fixed: the Discover search bar overflowed when "Update" was shown, hiding it under the Explore link; fast typing after
+  accepting an autocomplete suggestion moved the caret back.
+- Review fixes (batch 12): KQL and filter pills share one per-field predicate (`sql/fieldPredicates.ts`), so the
+  "exists" / "does not exist" pills now work on JSON array paths (`[]` counted as present) and whole JSON columns (`{}`),
+  and an is / is-not pill on a whole JSON column matches nothing instead of failing. Filters on a dynamic JSON path read
+  as a typed subcolumn (`.:Int64`, typed from a 1,000-row sample) now compare the bare path as text
+  (`toString(Payload.x)`, `toFloat64OrNull(toString(...))` for ranges): rows holding another type (e.g. `"503"`) are no
+  longer dropped as NULL, and a non-numeric value no longer fails the query; GROUP BY / aggregates and array paths keep the
+  typed read (required there), so a value of another type still reads as empty in charts and top values. A float compares
+  by its text (`1.5`, not `1.50`). The full-range value lookup no longer aliases its result as `value` / `count` (shadowed a
+  real column of that name in the caller's filters) and accepts quoted column names again. A JSON column's path list taken
+  from the 1,000-row sample after the whole-table query failed is no longer cached as complete. Inspect SQL shows the
+  expanded times but "Copy" copies the macro form ("Edit as SQL" also uses it), with "Copy as shown" for the expanded text.
+  The filter editor's value lookup forgets the text typed for a previous field or operator.
+
+---
+
+## [0.78.0] — 2026-11-22
+
+### Added
+- **Rare values in value autocomplete.** After 2+ characters of a value in the KQL bar or the filter editor's value box, Observe also looks the prefix up over the whole time range (budgeted to 2 s and 20M rows read). Matches come first with their full-range counts, then the sampled values.
+- **Scan full range** in the field popover (Top values and Distribution) and on the Field statistics tab. It reruns the statistics over every matching document instead of the 5,000 newest (budgeted to 10 s and 20M rows read). The caption says whether the scan was complete, partial (hit the row-read limit, with the estimated total), unknown, or cut off by the time limit. Counts are marked approximate when they are estimates.
+
+---
+
+## [0.77.0] — 2026-11-22
+
+### Added
+- **Map / JSON field labels (round 5 #7).** Map and JSON columns and their keys / paths show a `Map` or `JSON` badge in the Discover sidebar and the Visualize field list; hovering a field's icon, name or badge shows where it comes from and its ClickHouse type.
+- **Typed JSON paths.** Dynamic (undeclared) JSON paths get their type from a small sample, so a numeric path is a number field: Visualize can average / sum / take percentiles of it, the field popover shows its distribution, and top values no longer count rows without the path as an empty value.
+
+### Changed
+- **KQL autocomplete drills into a JSON column** like a Map: accepting `Payload` inserts `Payload.` and lists its paths; values of a path are suggested from its typed column.
+
+### Fixed
+- **Security:** KQL value suggestions no longer run a lookup with an unknown typed field name spliced into SQL.
+- Visualize top values and metrics on a dynamic JSON path failed (`Data types Variant/Dynamic are not allowed in GROUP BY keys`, `Illegal type Dynamic of argument for aggregate function avg`).
+- `Payload.x < 100` matched every row without the path (a missing value read as 0); `Payload.name > 1` failed ("Cannot parse string as Float64").
+- `Payload.user.id : 1*` failed (ILIKE on a number); `Payload.tags : retry` on an array path failed; `Payload : x` failed parsing `x` as JSON (now matches nothing); `not Payload.x:*` matched nothing.
+- Filter pills on JSON paths: ranges compare numerically, "does not exist" counts rows without the path, "contains" works on numeric paths, array paths match any element.
+- The document panel no longer shows only an error when the JSON-path lookup of one column failed; the path list falls back to the sample when the whole-table lookup fails (e.g. times out).
+
+---
+
+## [0.76.0] — 2026-11-22
+
+- Discover and Visualize share one query bar component (`src/components/QueryBar.tsx`): data view picker, Schema button, Add filter, query menu, KQL search bar, with page-specific trailing controls. `lens/QueryRow.tsx` is now a thin wrapper.
+- Visualize: the "Visualize" title left of the data view picker is removed; the picker moved into the query bar row (same place as Discover).
+- New "Schema" button next to the data view picker (Discover and Visualize) opening a modal with the view's columns and ClickHouse types, with a filter box.
+
+---
+
+## [0.75.0] — 2026-11-22
+
+- Visualize is wrapped in `PluginPage` (as Discover is), so the side-menu entry is marked active whenever the page is open.
+- An empty Visualize workspace shows the dimension slots (Horizontal axis / Vertical axis / Breakdown) with add buttons.
+- Removing the only horizontal axis of a line/area/bar/heatmap keeps the chart type and shows an empty visualization instead of switching to Metric.
+- Inspect SQL shows the macro-expanded SQL: Discover expands `$__fromTime`/`$__toTime` with the time range; Visualize's Inspector leads with `executedSql` and keeps the macro form after it.
+
+---
+
+## [0.74.0] — 2026-11-22
+
+- Visualize: the Fields list and the Dimensions panel are resizable with drag handles (Grafana `useSplitter`, the same as Discover's sidebar); widths persist in localStorage (`clickhouse-observe.lens.fieldsSplit`, `clickhouse-observe.lens.dimsSplit`).
+- Visualize: the Table chart paginates (`enablePagination`), in the page and in the exported dashboard panel, so a large table no longer hides its bottom / summary row.
+- Discover: the breadcrumb no longer repeats the page name (`Discover > Discover`); the `PluginPage` `pageNav` child was removed so the nav entry is the last crumb.
+
+---
+
+## [0.73.0] — 2026-11-22
+
+### Fixed
+- **A slow or stuck Discover tab no longer stalls the other tabs or Visualize.** Leaving a tab (switching, closing, opening another page) stops waiting for its queries, which frees Grafana's few concurrent query slots and drops results nobody shows.
+
+---
+
+## [0.72.0] — 2026-11-21
+
+### Added
+- **Visualize: Percentile rank** (round 3 #22). Quick function with a `Percentile ranks value` input (any number, decimals allowed, default 0 as in Kibana): the share of a number field's values that are less than or equal to the value, shown as a percent ("77.67%") unless the metric has its own Value format. Label "Percentile rank (9) of SeverityNumber". Also as the inner metric of Differences / Moving average, and in Formula as `percentile_rank(field, value=N)` (0–1). Saved dashboard panels compute the same SQL and show it as a percent.
+
+### Changed
+- **Visualize pie / donut labels** (round 3 #18): drawn by the page instead of Grafana's piechart. Labels read like Kibana's ("info 43.93%", up to two decimals), sit inside the slice (the donut's ring) when they fit, otherwise outside with a leader line, and never overlap; the legend shows value and decimal percent; hovering a slice shows a tooltip; one click (or Enter) on a slice filters on its value. Saved dashboard pie panels are unchanged (Grafana's piechart).
+- **A fresh Visualize open starts with an empty workspace** (round 3 #19), as Kibana's Lens: the side-menu link no longer brings back the previous chart (the per-tab session draft is gone). A reload, Back, a shared link and Explore in Discover → Back keep the chart, which rides in the URL.
+- **Visualize opens faster** (round 3 #8): the chart query starts as soon as the table's columns are known (it no longer waits for the JSON-path lookup unless the chart uses a JSON path), and Visualize skips the text skip-index lookup it never used — one query and two round trips fewer before the chart on a table with a JSON column (perf-50m: 7 → 6 queries). Discover reads the skip indexes alongside the columns instead of after them (one round trip fewer before its first query).
+
+### Fixed
+- Search suggestions no longer reopen after Enter (or Clear) when a value lookup was still pending (round 3 #20; the shared search bar, so Discover too).
+- Metric tiles by category fit the chart area: rows shrink from 140 px down to 110 px before the grid scrolls (the third row was cut by 8 px; round 3 #23).
+
+### Fixed (coordinator, batch 11)
+- Saved pie and donut panels show each slice's value ("payments"), not "Count of records" for every slice (the metric field is no longer renamed for pies, as for metric tiles in 0.69.2).
+- A Discover link with a search no longer sends its list and histogram queries twice when field discovery finishes before the first fetch (12 → 10 queries on the fixture).
+---
+
+## [0.71.0] — 2026-11-21
+
+- Saved Visualize panels with a date histogram bucket like Visualize's auto interval (about 60 bars) instead of ~1-minute buckets drawn as hairlines.
+- Add to dashboard: panel and dashboard titles start empty with placeholders (`Logs`, `Log volume`, `Discover export`) instead of prefilled text. A Logs table capped at 1,000 rows is titled `Logs (newest 1,000)` by default, and its info text states how many documents matched when it was added.
+- Cancel in Visualize (edit from a dashboard) also asks `Leave with unsaved changes?` when the dashboard could not be loaded; the baseline is taken from the URL at entry.
+- Short links drop `?orgId=1` (`/goto/<uid>`).
+
+---
+
+## [0.70.0] — 2026-11-21
+
+- Discover: a data view with no mapped columns (e.g. no time field) opens with a Summary column (`key: value` of every field) instead of blank rows.
+- Discover: data views without a time field show the matching count ("200 of 41,520 loaded", Load all) from one count query.
+- Discover: the document panel overlays the grid (Kibana flyout) instead of squeezing it; grid, Message column and pager stay intact.
+- Discover: the Message column no longer overlaps an added column at 1440 px (minimum width now on the cell).
+- Discover: fewer queries on load with a search: windowed document search is at most 3 steps; empty Map columns are sampled once.
+- Histogram tooltip reads "Count of records N".
+- Single-document permalink is shorter: the time range travels only inside `ret`. Old links still open.
+- Field sidebar default width 24 % (min 240 px) so long names fit.
+- A link naming a personal data view missing from this browser shows a warning instead of silently opening another view.
+
+---
+
+## [0.69.2] — 2026-11-21
+
+### Fixed
+- Panels saved from Visualize with a top-values breakdown no longer show phantom series on the dashboard (pie / donut slices all named "Count of records", "payments k0 = 0", doubled bar legends "k1 auth", zero metric tiles): the row-kind columns are hidden, Other / (missing) rows are labelled in the query, and metric tiles keep their per-value names ("payments", or "payments · Count of records" with several metrics).
+
+---
+
+## [0.69.1] — 2026-11-21
+
+### Fixed
+- Value suggestions no longer narrow to the value already in the query: with `ServiceName: "frontend"` in the search bar (or as a filter), typing a ServiceName value offers every service. Suggestions are scoped to the time range and the filters on other fields.
+
+---
+
+## [0.69.0] — 2026-11-21
+
+### Changed
+- Data views without a time field: Visualize hides its time picker and the Time shift / Reduced time range metric options (Discover already hid its time picker and histogram). Choosing "No time field" for a data view shows a short warning that every search reads the whole table.
+
+---
+
+## [0.68.1] — 2026-11-21
+
+### Changed
+- The Logs page is now called Discover (menu item, page title, default "Discover export" dashboard name). The URL stays `/logs`, so existing links keep working.
+
+---
+
+## [0.68.0] — 2026-11-21
+
+### Added
+- **Four chart types in Visualize (R3-CHARTS):** **Bar horizontal** (its own switcher entry; top values with long labels, largest on top, the category axis sized to the labels with `…` and the full text on hover), **Donut**, **Heat map** (e.g. errors per service over time: rows in rank order, colour legend, a count with no row is 0 (other metrics: empty cell, distinct from 0), tooltip, click-to-filter, keyboard grid) and **Gauge** (arc or horizontal bar, one per Break down by value up to 12, maximum from the Maximum value metric, a typed number or automatic, optional colour bands).
+- Each saves to a dashboard as the matching native Grafana panel: barchart (horizontal), piechart (donut), heatmap (time on X; a colour-coded table matrix for categories on X), gauge / bar gauge.
+- Suggestions: `Heat map` for a date histogram with a category breakdown, `Bar horizontal` for top values on X, `Gauge` for a Metric with a Maximum value.
+
+### Changed
+- A chart switch now also parks the metrics the target can't show (Pie / Donut / Heat map / Gauge show one) and restores them on the way back; a Maximum value metric is parked with its role instead of becoming a plain metric on Bar / Table.
+- Bar horizontal's dimension groups read `Vertical axis` (categories) and `Horizontal axis` (metrics).
+
+---
+
+## [0.67.0] — 2026-11-21
+
+### Added
+- **Standard deviation and Last value (LENS-CALC-01).** New quick functions: population standard deviation of a number field (as Elasticsearch's `std_deviation`), and the value of the newest document (by the data view's time field) that has the field.
+- **Time-series calculations.** A "Calculations" group in the metric editor: Cumulative sum, Differences, Moving average (Window size 1–100, default 5) and Counter rate (per second). Each wraps a metric ("Moving average of Median of duration"; Cumulative sum adds counts or sums) and is calculated per series. They need a date histogram: without one they are disabled with the reason, and a chart that loses its date histogram shows why instead of wrong numbers.
+- **Formula functions:** `standard_deviation`, `last_value`, `cumulative_sum`, `differences`, `moving_average(…, window=5)`, `counter_rate`, `overall_sum`, `overall_average`, `overall_min`, `overall_max` — e.g. `count() / overall_sum(count())` for percent of total. The function reference is grouped (Aggregations, Time series, Overall, Math).
+- Every quick function has a short explanation (tooltip and a note under the grid).
+
+### Changed
+- Empty metric values (a bucket with no values, the first bucket of a difference) are gaps in charts and empty table cells instead of 0; counts stay 0.
+- Top values "Rank by → Custom metric" lists only metrics that can rank (not calculations, except Cumulative sum, which ranks by its total).
+
+### Fixed
+- Saved dashboard panels with a week / month / year interval and Include empty rows failed with a ClickHouse WITH FILL type error.
+- Normalize by unit on a saved panel with a typed minimum interval used the dashboard interval instead of the bucket length.
+
+---
+
+## [0.66.0] — 2026-11-21
+
+### Added
+- **Visualize has Discover's query row (R3-QUERYBAR).** Add filter, the query menu (Clear all, load saved query, pin / negate / disable all), and the KQL search bar with autocomplete sit under the toolbar, above the filter pills. Typing changes nothing until Enter; the query goes to the shared `q` URL param (one history entry) and the chart re-runs once. An invalid query shows the error in the bar and in place of the chart.
+
+### Changed
+- The read-only query / filter-count summary in the Visualize toolbar is removed (the bar shows the query).
+
+---
+
+## [0.65.0] — 2026-11-20
+
+- Changed: opening or saving a saved search names the Discover tab after it (was "Untitled") and puts its id in the URL (`ss=<id>`). The id is cleared when the query, filters, columns or sort are changed, or the data view switched, and a link carrying only `ss` reopens the saved search in a fresh browser. The Share link keeps `ss`.
+- Added: a "Store time range" checkbox in the Save search dialog (default on, as before); a search saved without it leaves the current time range alone when opened.
+- Fixed: the delete (trash) button in the Saved searches menu has the accessible name "Delete saved search <title>".
+- Changed: new shared saved searches are stored in a Grafana folder "Observe saved searches" (created on first save through the Grafana 12+ folder API); when the user cannot read, create or write it they go to General as before. Existing ones stay where they are and are still listed by tag across folders.
+
+---
+
+## [0.64.0] — 2026-11-20
+
+- Discover grid: the default row is now one line of message with an ellipsis (about 40 px instead of 83 px; "Body cell lines" default 3 -> 1). A saved Display options choice still wins. The histogram is 104 px tall (was 128) with a tighter header, so more rows fit above the fold.
+- Discover pager: shows the number of matching documents (the histogram's count, no extra query): "200 of 1,207 loaded", and the document panel reads "1 of 1,207". Paging past the loaded rows fetches at least 200 rows per request (was exactly the missing page, 50). A "Load all N" button appears when at most 5,000 documents match. Raw SQL and views without a time field keep "200 rows loaded+".
+
+---
+
+## [0.63.0] — 2026-11-20
+
+- Filter builder: one pill can now hold several conditions combined with OR and AND, with nesting (AND of ORs, OR of ANDs, up to three levels like Kibana). Each condition row has "Add OR condition" / "Add AND condition" and a delete button; the Preview line shows the combined filter (for example `ServiceName = payments OR (ServiceName = auth AND SeverityNumber = 17)`).
+- Compound pills negate, disable, pin, edit and delete as a whole, appear in the URL and saved searches, and read as one pill (`NOT (...)` when excluded). Single-condition pills and existing links are unchanged.
+
+---
+
+## [0.62.0] — 2026-11-20
+
+- Visualize opened from a dashboard panel: "Save and return" is now one click (no confirm dialog); the panel keeps its title and description. A concurrent dashboard change is still reported (the dialog opens with the reason) and nothing is overwritten.
+- "Cancel" asks "Leave with unsaved changes? / Discard changes" only when the chart differs from the panel it was opened from; no prompt when nothing changed.
+- Visualize "Explore in Discover" opens in the same tab (browser Back returns to the chart); Ctrl/middle-click still opens a new tab.
+- Share dialog short-link hint: "anyone who can open this Grafana can use it" (links work anonymously when anonymous access is on).
+
+---
+
+## [0.61.0] — 2026-11-20
+
+- Visualize: the dimension editor's footer (Remove dimension / Close) is pinned to the bottom of the side panel, so it stays visible when the editor (for example Top values) is taller than the viewport; only the body scrolls.
+- Visualize pie: when a slice is under 5% of the total the on-slice labels are dropped (they overlapped, "warn 8%" over "debug 6%") and the legend shows value and percent for every slice.
+- Visualize time axis: the last tick label is no longer clipped at the right edge (a tick whose label would not fit is dropped, so an 8 h range ends on 13:00), and Line / Area no longer slope down to 0 over an empty partial edge bucket.
+
+---
+
+## [0.60.0] — 2026-11-20
+
+- Fix: the ClickHouse dev healthcheck never passed (compose interpolated `$rc` away), so the MEMORY_LIMIT_EXCEEDED self-restart could not run; `$$rc` now (finding 1).
+- Fix: Discover → Add to dashboard table panel no longer shows "COUNT 200" for 1,207 matches: it holds the newest 1,000 documents, pages, and says so in its description (finding 3).
+- Fix: the dashboard Log volume panel uses about 60 buckets like Discover (`maxDataPoints: 60`), not one per pixel of panel width (finding 10).
+
+- Fix: after an invalid search, Discover's histogram no longer keeps the previous search's bars and row count; it says "No chart: the search has an error", as Kibana clears its chart (finding 2).
+- Fix: the Discover histogram tooltip shows exact counts with separators ("Total: 1,920"), not "1.92 K" (finding 6).
+- Fix: the Field statistics tab says "Calculated from 2,161 records" when every matching document was used; "sample" only when the 5,000-row cap is reached (finding 20).
+- Fix: the document JSON view shows every DateTime column as ISO 8601, including the partition column `TimestampTime` (finding 18; the single-document link length is unchanged).
+- Discover histogram: Millisecond interval (Kibana has it); scaled through 2/5/10/…/500 ms and then seconds with the usual notice when it would exceed 1,000 bars; buckets use `toDateTime64(ts, 3)`; maps to Visualize's `1ms` both ways (finding 21).
+- Fix: a `bd` link parameter that can't be applied (junk, or a field this data view lacks) shows a dismissible notice above the histogram instead of being dropped silently (finding 17 / round-1 #45).
+
+---
+
+## [0.59.0] — 2026-11-20
+
+- Fixed: opening Discover with a query (`q=`) or filters in the URL no longer runs the document list and the histogram twice. The re-run after field discovery now happens only when the SQL built with the discovered fields differs from the SQL that already ran (a Map key or JSON path unknown at first); a config-column search such as `SeverityText : error` compiles the same and is not repeated or cancelled.
+
+---
+
+## [0.58.0] — 2026-11-20
+
+- Faster field discovery on big tables: the Map-key sample now reads the latest hour of the range first (cost no longer grows with table size or range), and only widens to the full range, then 7 days, when a window has too few rows to hold any keys.
+- A Map column that is simply empty in the range (e.g. ScopeAttributes) is no longer sampled a second time on every load.
+
+---
+
+## [0.57.0] — 2026-11-20
+
+### Changed
+- **Faster document list on long ranges (PERF-SEARCH).** With the default newest-first sort the list searches the most recent hour first and widens (6 h, 36 h, full range) only until the page is full, so a selective filter over 7+ days no longer scans the whole range before showing rows. Same rows, order and paging; the histogram and total still cover the whole range. Other sorts are unchanged.
+- **Indexed wildcard search.** If the message column has an `ngrambf_v1` index on `lower(Body)`, `*term*` searches use it (`lower(Body) LIKE '%term%'`). Setup and DDL in `docs/data-view-setup.md`. Without the index nothing changes.
+
+---
+
+## [0.56.0] — 2026-11-20
+
+### Changed
+- **Dev ClickHouse no longer locks itself out (#1).** Server cap 2 GiB to 3.5 GiB, container limit 3 GiB to 4 GiB, `restart: unless-stopped`, jemalloc returns freed pages after 1 s, and the healthcheck restarts the container when the server answers MEMORY_LIMIT_EXCEEDED.
+- **Chart-type switches reuse the last result (#5).** Bar to Line to Area no longer re-runs identical SQL: the rows of the last 8 distinct queries are kept for 60 s (keyed by datasource, compiled SQL and time range). A new Refresh button next to the time picker always re-runs.
+- **Surrounding documents search a narrow window first (#6).** Neighbours are looked up within 1 min of the anchor and the window widens (1 h, 1 d, 30 d, unbounded) only while fewer rows than requested come back, so large tables read a few granules instead of every part.
+- **Discover histogram value axis uses the Visualize number format (#9).** `1,000`, `25,000`, `50M`, `1.5B` instead of `1 Mil`.
+
+---
+
+## [0.55.0] — 2026-11-20
+
+### Fixed
+- **Faster page load.** Discover and Visualize no longer repeat schema queries: `system.columns`, JSON-path discovery and Map-key samples run once per table and are shared by every part of the page (cached for the session, cleared by the field list's refresh). The default view's schema is not read when the link names another view. The Map-key samples that fill the field list read only the current time range (widened to 7 days only when nothing is found) instead of the whole table.
+- The trace-link probe (`SELECT '' AS traceID`) now runs only when a trace link is first needed (opening a document with a trace id), not on every page load.
+
+---
+
+## [0.54.0] — 2026-11-20
+
+### Added
+- **Shared saved searches (comparison #5).** "Save current" now stores the search as a panel-less Grafana dashboard tagged `observe-saved-search`, so every user who can see dashboards sees it in the Saved searches menu (like Kibana saved objects). Browser-only searches stay listed (marked "(this browser)"); if the viewer cannot create dashboards the search is saved in the browser and the menu says so.
+- **Description and tags** in the save dialog; the description shows as the item's tooltip, tags as #tags.
+- **Copy column** in the column header menu: copies every loaded value of the column, one per line.
+
+### Fixed
+- **Explore in Discover from Visualize keeps the chart's breakdown** (`bd=field:col:<expr>`) when the chart's top-values field is a known column (#38).
+
+---
+
+## [0.53.0] — 2026-11-20
+
+- Pie: distinct stable colour per slice (as in XY), "name NN%" labels, grouped legend values.
+- Metric: a single tile is centred at a Kibana-like size; per-value tiles in a 3-column grid with the metric name as subtitle.
+- Table: thousands separators and wrapped headers.
+- Top values: "Group remaining values as Other" on by default for new breakdowns.
+- Dimension editor no longer clips at 1440 px.
+- Dashboard export: XY series keep their Visualize colours.
+- Inspector: SQL shown as text, "Result rows" instead of "Hits", ClickHouse stats only when present, metric value format in the Data view.
+
+---
+
+## [0.52.0] — 2026-11-20
+
+### Added
+
+- **Map keys as fields (Kibana parity).** Keys of `ResourceAttributes`, `LogAttributes`, `ScopeAttributes` (and any Map column) are ordinary fields (`ResourceAttributes.host.name`) in the field sidebar, the Add filter field picker and the Field statistics tab; capped at 100 keys per column.
+- **Empty results help.** "No results match your search criteria" with tips and a "Search entire time range" button; the empty histogram is hidden.
+- **Filter groups and bulk menu.** Pills can be grouped with OR (or AND); a ⋮ menu next to the pills offers Enable all, Disable all, Pin / Unpin all, Invert inclusion and Remove all.
+- **Unknown field warning.** `nosuchfield : x` warns that the field is not in the data view.
+
+### Changed
+
+- **After a failed or invalid query the previous rows are no longer shown**; the error replaces them.
+- **Field statistics:** empty strings count as "(blank)" values; time fields show an earliest / latest range.
+
+---
+
+## [0.51.0] — 2026-11-19
+
+### Added
+
+- **Visualize XY tooltip (Kibana parity).** Hovering a Bar / Line / Area chart shows a crosshair and a tooltip with every series at that X (time header `Jan 5, 2026 @ 09:00`, colour, name, value with thousands separators), the series under the pointer highlighted; focusing a bar or point with the keyboard shows it too.
+- **Legend colour picker.** The legend ⋮ menu has a colour palette and `Reset color`; the choice is kept in the chart state (URL, draft, saved chart) and does not re-run the query.
+
+### Changed
+
+- **Stable series colours.** A breakdown value keeps its colour across chart types and click-filters (colour by value, not by position).
+- **Legend and stack order** follow the Top values rank (count descending by default), with Other / (missing) last.
+- **Value axis** ends on a nice tick (a 140 peak → 0–140 by 20 instead of 0–200) and count axes never show fractional ticks.
+- **Time axis** ticks fall on round times with the date under the first tick; no automatic "Timestamp" axis title; partial first / last buckets are shaded.
+- **Lines** are drawn without a dot on every point (dots on hover, focus or isolated points).
+- **Numbers** in the XY chart use thousands separators (`9,264` instead of `9.3K`); axes abbreviate only from a million.
+- **Line has no sub-type** (Kibana Line never stacks): the Stacked / Percentage / Unstacked control is hidden for Line, which always draws unstacked; old links with line + stacked still load.
+- **Chart type switch** keeps the previous chart on screen until the new one is ready (no blank frame).
+
+### Fixed
+
+- Brushing a time range now also works when the drag starts on a bar; a click without movement still opens the filter chooser.
+- Line charts with a Percentage sub-type kept from Bar / Area no longer draw percentages (chart, `panelSpec` and dashboard export).
+
+---
+
+## [0.50.0] — 2026-11-19
+
+### Added
+- **Save and return (Visualize).** Edit in Visualize from a dashboard panel now opens Visualize with `Cancel` (back to the dashboard unchanged), `Save as new` and `Save and return`. Save and return keeps the panel's title and description in the dialog, replaces that panel in place (same id, position and size) and returns to the dashboard on the time range it had. If someone saved the dashboard in between, the save is refused with a clear message instead of overwriting their change.
+- **Open in Discover.** Logs panels added from Discover have `Extensions → Open in Discover` in the panel menu: Discover reopens with the panel's query, filters, columns, data view and the dashboard's time range.
+- **Share in Visualize.** A `Share` button in the Visualize toolbar opens the same dialog as Discover's (absolute / relative time, Copy link).
+- **Short links.** Copy link in Discover and Visualize copies a Grafana short link (`/goto/…`), with a `Short link` switch; the full link is used if shortening fails.
+- **Add to dashboard: panel titles.** The Discover dialog lets you title the logs table and the volume histogram.
+
+### Changed
+- **Discover → Add to dashboard opens on Discover's time range** (it used to open on "Last 1 hour", so both panels showed No data). An existing dashboard keeps its own range.
+- **The exported logs table shows Discover's columns** in Discover's order and names (Time, Level, Service, Message, …), with the message wrapping and a row count in the footer, instead of every raw column.
+- **Duplicate dashboard titles** are flagged in the Add to dashboard dialog while typing, and Grafana's name conflict (and other save errors) are explained in the dialogs instead of a raw error.
+- **Legends of saved charts** show the breakdown value (`payments`) instead of `m0 payments`, and the volume panel shows `error` instead of `count error`.
+- **Saved time-series count charts no longer draw lines across empty buckets**: empty buckets are 0, as in Visualize with Include empty rows.
+- **The `Saved` button is now `Saved searches`** (secondary, folder icon, caret) and has no tooltip covering the menu's `Save current`.
+
+### Fixed
+- Add to dashboard checkbox labels were centred away from their boxes.
+- `$` in a search value inside Discover's exported panels could be interpolated by Grafana as a dashboard variable.
+
+---
+
+## [0.49.0] — 2026-11-19
+
+### Added
+- **Column resize (PARITY-GRID).** Drag a column header's right edge (or focus the handle and use ←/→; double-click resets). Widths are kept with the columns in the URL and saved searches and never re-run the query. Dragging the header body still reorders.
+- **Column header menu.** Clicking a header name opens a menu like Kibana's: Sort ascending, Sort descending, Move left, Move right, Reset width, Copy name, Remove column (the small ‹ › × icons are gone).
+- **View single document.** The document panel links to `doc/<dataViewId>/<docId>`, a permalink page showing that one document (same identity as surrounding documents); filtering from it returns to Discover with the filter.
+- **Add filter on Surrounding documents.**
+
+### Changed
+- **Document panel navigation covers every loaded row** (`51 of 200`, not `1 of 50`), fetching more when stepping past the last loaded row; the grid follows to the document's page. ←/→ step between documents, Escape closes the panel, focus moves into the panel and back to the row. "First / Last log on this page" are now "First log" / "Last log".
+- **Wider document panel** (55 % by default, at least 400 px, still resizable); field names wrap at the dots; the panel toolbar wraps so the search box is never cut; JSON shows the time as ISO 8601.
+- **Field popover:** filter for / out buttons are always visible on every value, with a bar gauge; "sample records" only when the 5,000-row sample is full; Map keys can be added as a column in one click from the key list; the drilled key's back link sits inside the popover and long names wrap.
+- **Surrounding documents:** the anchor row stays highlighted on any zebra stripe; dense rows with page scroll; the anchor stays in view after Load newer; the detail panel is sticky and resizable.
+
+### Fixed
+- Adding columns no longer collapses the field list to one-letter names or clips the grid and pager on the right; the grid scrolls sideways inside its own area and the message column keeps a readable width.
+- Sorting by a column keeps time order (newest first) among equal values.
+- The Body field can no longer be added as a second column while the Message column shows Body (its field-list entry says so).
+- The cell action bar on the first row no longer covers the column header.
+
+---
+
+## [0.48.0] — 2026-11-19
+
+### Changed
+- **Discover auto-refresh is off by default** (Kibana: paused). It used to start at 30 s, re-running the search every 30 seconds even on an absolute past window. A chosen interval is kept in the URL (`refresh=1m`) and restored from links.
+- **Histogram starts with "No breakdown"** (Kibana's default; it used to break down by severity). `bd=severity` or a field breakdown in the URL still applies.
+- **Finer auto histogram intervals:** 7 days now buckets at 3 hours (56 bars, as Kibana) instead of 6 hours; 15-minute and 12-hour steps added. Visualize's automatic date histogram uses the same steps, so it changes the same way.
+- **Too-fine intervals are scaled, not disabled:** Second / Minute / Hour / Day are always selectable. When an interval would make more than 1,000 bars it is scaled to the finest round interval that fits, and the caption shows `(interval: Minute, scaled to 15 minutes)` with a `⚠ Scaled to 15 minutes` notice (Kibana: "scaled to 10 minutes").
+- **Histogram axis:** ticks on round times (every 30 minutes, every hour, midnight …) spaced so labels never collide; 7-day ranges read `1st … 7th` with `January 2026` (Kibana), sub-day ranges `HH:mm` with the date under the first tick and each new day, multi-month ranges `Jan 2026`.
+- **Partial buckets** (only partly inside the time range) are drawn faded on a grey band, with a tooltip note.
+
+### Fixed
+- **Histogram brush snapped inward to whole buckets** (a 4.8 h → 14.4 h drag became 06:00 → 12:00) and a drag inside one bucket gave `from == to` and an empty result. The brush now uses the exact dragged times (whole seconds, at least one second or one pixel wide) and the new range is re-bucketed. A click zooms to the clicked bucket (start → end) instead of a half-bucket window around its start.
+- **Row count one short of every other count** (2,160 vs Kibana's and the field popover's 2,161 for 08:00–12:00): the histogram dropped the bucket starting exactly at the range end, which holds rows at `to` (the range includes its end).
+- **The histogram's two-line first axis label overlapped the `N rows (count)` caption** (document panel open, or 0 rows): the axis row grows to two lines when needed.
+- **A malformed `bd` URL parameter was ignored silently while the URL kept it:** `bd=field:ServiceName` (no `col:` prefix) now resolves to the column and the URL is rewritten to `field:col:ServiceName`; an unknown field or junk value is dropped from the URL.
+
+---
+
+## [0.47.0] — 2026-11-19
+
+### Added
+- **Edit in Visualize from a dashboard panel** (LENS-SAVE-02; spec 20-lens.md). Panels added to a dashboard from Visualize get `Extensions → Edit in Visualize` in their panel menu (Kibana's "Edit visualization in Lens"): it reopens the chart in Visualize with its dimensions, query, filters and data view, and the dashboard's time range. The panel stays a normal Grafana panel. Other panels don't show the item. Requires a Grafana restart (plugin.json declares the new link).
+- **Default time range setting** (spec 30-shared.md SHARED-STATE-02; Kibana's `timepicker:timeDefaults`). App config → `Default time range` (From / To, time expressions or absolute dates): the range Discover and Visualize open on when a link carries none. Dev provisioning opens on the fixture window (2026-01-01 → 2026-01-08 UTC).
+
+### Changed
+- Visualize no longer repeats the data view's table next to the data view picker; the table is in the picker's tooltip. The carried query / filter summary shows only when there is one.
+
+### Fixed
+- **Visualize: switching to Metric (or Pie) lost the date histogram and there was no way back** (LENS-TYPE-01). The dimensions a chart can't show (a date histogram on Metric / Pie, an XY chart's Style and layers) are now parked and come back when switching to a chart that can show them. Dropping a time field on Metric / Pie returns to the time chart; it used to be silently dropped again.
+- Visualize: a time field dropped on a bucket slot (Horizontal axis, Break down by, Rows) makes a date histogram instead of top values of timestamps.
+
+---
+
+## [0.46.0] — 2026-11-19
+
+### Added
+- **Keyboard and screen-reader support** (#33, SHARED-A11Y-01; spec 30-shared.md "Keyboard and accessibility").
+  - **Popovers are dialogs:** the field popover, Add filter, Edit filter, histogram bucket actions, histogram legend actions, cell Expand, Breakdown picker, Display options, field type filter and the Visualize dimension editor are announced as dialogs with "You are in a dialog. Press Escape, or click outside the dialog, to close." Escape closes them (also when they were opened by mouse and focus is still on the page), focus moves in when they open and goes back to the opener when they close.
+  - **Menus:** the filter pill menu and the Visualize legend ⋮ menu are real menus: focus starts on the first item, ↑ / ↓ / Home / End move, Escape or Tab closes and returns to the pill or ⋮ button.
+  - **Field buttons:** Discover field rows have a `Preview log.level: string` button that opens the field popover from the keyboard; the row's actions (`Add log.level as column`, exists / missing) show while the row has keyboard focus. Visualize keeps `Add log.level to workspace`.
+  - **Keyboard drag and drop on Visualize:** each field has a `Drag <field>` handle. Space or Enter lifts the field, the arrow keys move between the drop targets that accept it (the workspace and each dimension group's slot, highlighted), Space or Enter drops it, Escape cancels. Every step is spoken through a live region ("Lifted ServiceName. 3 drop targets. Over the workspace…", "Dropped ServiceName on Breakdown.").
+  - **Results grid:** the keyboard cell is exposed through `aria-activedescendant`; column headers sort with a button (and carry `aria-sort`); column actions are named per column (`Move ServiceName left`, `Remove column ServiceName`) and show on keyboard focus.
+  - The hit count under the histogram is a status region (the new count is spoken after each search); the KQL bar, SQL editor, rows-per-page, document-detail search and data view search have accessible names.
+
+### Fixed
+- Visualize: the Style toolbar button used an icon name that no longer exists in @grafana/ui 13 (`paint-brush` → `palette`), and the Intervals granularity slider lacked the now-required `inputId`; both broke `npm run typecheck` on batch-4.
+
+---
+
+## [0.45.0] — 2026-11-19
+
+### Added
+- **Layers on Visualize** (#28, LENS-LAYER-01; spec 20-lens.md "Layers"). XY charts (bar, line, area) get `+ Add layer` below the dimensions → `Select layer type`: Reference lines, Annotations (time charts only), Visualization (shown, not available yet). Each layer is a card with ⋮ layer actions Duplicate layer, Clear layer, Remove layer; its items open an editor that replaces the panel (`← Back`), like Style.
+  - **Reference lines:** Static value (a new line starts at the data's highest value) or Computed (Count, Average, Sum, Minimum, Maximum, Median, Unique count of a field, over the chart's query, filters and time range); Label, Color, Axis side Left / Right, Line style Solid / Dashed / Dotted, Fill None / Above / Below. A line beyond the data widens the axis so it stays visible.
+  - **Annotations:** Static date (a point in time or a range with an End date) or Query (KQL; marks the newest 100 matching documents in the time range, ignoring the chart's query and filters as in Kibana's default); Label, Color. Drawn as dashed vertical markers (ranges as shaded bands) with a hover title.
+  - Layers live in the chart (`lens` URL param, draft), survive switches between bar / line / area, and carry over to exported dashboard panels as Grafana thresholds (static left-axis reference lines).
+
+### Changed
+- The Style toolbar button uses the `palette` icon and the Intervals granularity slider has an `inputId` (fixes two typecheck errors on the base, same change as in `feat/shared-a11y-01`).
+
+---
+
+## [0.44.0] — 2026-11-18
+
+### Added
+- **Style and Legend panels on Visualize** (#27, LENS-STYLE-01; spec 20-lens.md "Style and Legend panels"). XY charts (bar, line, area) get `Style` and `Legend` toolbar buttons above the dimension panel; each swaps the panel for a settings view with `← Back`.
+  - **Style → Appearance:** Bar orientation Vertical / Horizontal (horizontal bars put the categories on the left and the values along the bottom).
+  - **Style → Titles and text:** Bar values Hide / Show, if able (a value is drawn on a bar segment only when it fits).
+  - **Style → Left / Bottom / Right axis:** Axis title None / Auto / Custom (Auto = the metric names on the value axis, the bucket on the category axis), Gridlines, Tick labels, label Orientation Horizontal / Vertical / Angled; on value axes Axis scale Linear / Logarithmic / Square root, Bounds Full / Data / Custom (lower / upper, validated; Data is off for bar charts, as in Kibana) and Round to nice values. The right axis section appears when a metric is on the right axis (LENS-DIM-02).
+  - **Legend:** Visibility Auto / Show / Hide (Auto hides a single series without a breakdown, as in Kibana), Position Outside / Inside, Alignment (outside: Right / Left / Top / Bottom; inside: a corner of the plot), Layout List / Grid.
+  - Settings live in the chart (`lens` URL param, saved chart, draft) and carry over to exported dashboard panels where Grafana has an equivalent (legend show / placement, axis label, gridlines, log scale, min / max, soft min 0 for Full bounds, bar orientation, value labels, x tick rotation).
+
+### Changed
+- XY charts show automatic axis titles, and the legend is hidden for a single series without a breakdown (Kibana's defaults). Every other default draws as before (legend below the chart as a list).
+
+---
+
+## [0.43.0] — 2026-11-18
+
+### Added
+- **Table: Split metrics by** (LENS-CHART-01; spec 20-lens.md "Table: groups Rows / Split metrics by / Metrics"). A Table now has three groups. Buckets in *Split metrics by* turn their values into metric columns (`error › Count of records`, one column per value × metric, in first-seen order, capped at 100 value combinations); *Rows* keep one row per value combination. A row without a combination shows an empty cell, not 0. Moving a bucket between the two needs no new query.
+- **Table: Summary row** per metric column (None, Sum, Average, Value count, Minimum, Maximum — Grafana table footer reducers) and **Color by value** (None / Cell / Text, continuous green-yellow-red scale), in the metric editor when the chart is a Table. Both apply to every pivot column of that metric and carry over to the exported dashboard panel.
+- **Metric chart tiles**: a grid of tiles (one per *Break down by* value, or one tile) with the label top-left and the big value bottom-right in the metric's Value format; a tile without a value shows a dash. The *Secondary metric* is shown under the label, and the new **Maximum value** group draws a progress bar (primary ÷ maximum, capped at 100 %). The primary metric's series colour colours the value and the bar.
+- Table and Metric options are kept in the URL / saved chart (`pivot` on buckets; `summary`, `colorBy`, `role: "max"` on metrics). Unknown or ill-typed values from a link are dropped.
+
+### Changed
+- The Metric chart renders its own tiles instead of Grafana's Stat panel (`data-panel="tiles"`). Exported dashboard panels still use Stat.
+- Switching chart type drops Table pivots and the Metric chart's Maximum value role (they become ordinary rows / metrics); a Metric chart left with only a maximum gets a Count of records as its primary metric.
+
+---
+
+## [0.42.0] — 2026-11-18
+
+### Added
+- **Share this Discover session** (DISC-SESSION-01). A `Share` button in the Discover toolbar opens a modal with a `Use absolute time range` toggle (off keeps a relative range such as "Last 15 minutes", so the link shows the latest data when opened; on pins the exact range shown, as epoch ms; disabled when the range is already absolute), a `You have unsaved changes` warning when no saved search of the view matches the current query, filters, columns and sort, and `Copy link`. The link carries only the URL codec's parameters (`q`, `filters`, `cols`, `sort`, `from`, `to`, `ds`, `interval`, `bd`).
+- **⋮ overflow menu in Discover**: `New session` (Discover on the current data view with no query, filters or column changes; pinned filters still apply), `Export tab results (CSV)` (the current search, up to 10,000 documents, the grid's columns in order, UTF-8 with BOM; disabled in raw-SQL mode), `Inspect` (the diagnostics drawer) and `Create alert rule` (opens Grafana's new alert rule form, prefilled: query A counts the documents matching the current search, query, filters and time field included, over a window equal to the current time range clamped to 1 min–7 days; B is a threshold `A > 0` and the condition. Needs `alert.rules:create` or Editor; disabled for views without a time field and in raw-SQL mode).
+
+### Security
+- CSV cells are formula-injection safe: a value starting with `=`, `+`, `-`, `@`, tab or carriage return is prefixed with `'` before RFC 4180 quoting.
+- The alert query reuses Discover's escaped WHERE clause; `$` inside string literals is written as `\x24` so the ClickHouse datasource's `$__` macros can't be injected through a search value.
+
+### Fixed
+- **Export tab results (CSV) saved the file under a random name** (same cause as the Inspector download; same helper).
+---
+
+## [0.41.0] — 2026-11-18
+
+### Added
+- **Discover session tabs** (#31 DISC-NAV-01; spec 10-discover.md "Discover tabs"). A tab strip above the Discover toolbar keeps several explorations open in one browser tab, each with its own query, filters, columns, sort, time, data view, interval and breakdown. `+` opens a tab on the current data view; each tab has a ⋮ menu (Rename, Duplicate, Move left / right, Close) and a close button; double-click renames; tabs drag-reorder. The ⌄ menu lists Opened tabs and Recently closed tabs (with "17 seconds ago"-style times; click to restore) and Clear recently closed. The active tab is in the URL (`_tab`), so reload and back / forward land on it. Up to 20 tabs, 10 recently closed.
+- Grafana's side-menu Discover entry (a URL with no state) reopens the active tab instead of an empty search. A link with Discover state but no `_tab` (shared link, Explore in Discover, trace deep link) loads into the active tab; a link with another session's `_tab` opens as a new tab.
+
+### Fixed
+- **Rename from a tab's ⋮ menu closed immediately.** The menu returned focus to its button on close, which blurred (and committed) the new name field; the editor now opens after the menu has closed and focuses a frame later.
+- **Cell Expand popover could be covered or clipped** (pre-existing, exposed by the shorter grid under the tab strip): it was drawn inside the grid, so opening past the grid's edge put it under the histogram or outside the window. It is now portalled with fixed positioning, below the cell when there is room (else above), clamped inside the window and following the cell on scroll.
+---
+
+## [0.40.0] — 2026-11-18
+
+### Added
+- **Inspector on Visualize** (#29, LENS-INSPECT-01; spec 20-lens.md "Inspector"). An `Inspect` button in the Visualize toolbar opens a right drawer with `View: Data | Requests`.
+  - **Data:** the chart's table (bucket columns then one column per metric), sortable headers (ascending → descending → off, `aria-sort`), 20 rows per page, ⊕ / ⊖ on top-values cells through the shared action registry (same names and pills as everywhere else; the synthetic "Other" / "(missing)" buckets and date buckets have none), and `Download CSV ⌄` Formatted (as shown: local date-times, grouped numbers) or Raw (as returned).
+  - **Requests:** "1 request was made", the latest chart query from the diagnostics tracer (the same spans as Discover's Diagnostics drawer) with duration and ClickHouse query id; tabs Statistics (Hits, Rows read, Bytes read, Data view, Data view ID, Table, Query time, Query time (ClickHouse), Memory usage, Request timestamp, Status — server numbers appear once `system.query_log` enrichment lands), Request (the SQL, plus the post-macro SQL when it differs) and Response (columns + first 100 rows), each with Copy.
+
+### Security
+- CSV export never writes a log value a spreadsheet would run as a formula: text starting with `= + - @`, tab or CR is prefixed with `'` (CSV injection); fields are RFC 4180-quoted. File names are reduced to `[A-Za-z0-9_.-]`.
+
+### Fixed
+- **Inspector Download CSV saved the file under a random name.** Grafana routes bubbling `<a>` clicks through its router, so the blob link was navigated to, not downloaded. Downloads now go through one helper (`src/utils/download.ts`) that dispatches a non-bubbling click (shared with Discover's CSV export).
+---
+
+## [0.39.0] — 2026-11-18
+
+### Added
+- **Query menu** (#30, DISC-SEARCH-03; spec 10-discover.md "Query menu"). A ⋮ button left of the Discover query input:
+  - **Apply to all** — Enable all, Disable all, Pin all, Unpin all, Invert inclusion (only the items that change something are listed). Pin / unpin / invert update the pinned store (D7) like the pill menu does.
+  - **Clear all** — clears the query and every filter on this page (stored pins are kept, same as the pill bar's Clear all).
+  - **Load query** — saved queries for the active data view (plus view-less ones), by name, with their description.
+  - **Save query** — name (unique per view, case-insensitive: "Name conflicts with an existing saved query"), description, **Include filters**, **Include time filter**. After a load the menu offers **Save changes to "…"** and **Save as new query**.
+  - **Manage saved queries** — list with delete.
+  - **Language** — KQL (checked); Lucene listed as not supported.
+- Saved queries are lighter than saved searches (query + filters + optional time; no columns / sort) and live in localStorage (`poortuna-clickhouse-observe:saved-queries`).
+
+### Security
+- Saved queries read back from storage are rebuilt field by field (`sanitizeSavedQuery`): filters through `sanitizeFilterPills`, a time range kept only when both ends are `now…` math or epoch milliseconds, size caps on name / query / description / entry count; the page re-sanitizes filters before applying them.
+- **Saved searches** (pre-existing): loading one now also runs its filters through `sanitizeFilterPills` (columns were already rebuilt by `sanitizeColumns`).
+
+---
+
+## [0.38.0] — 2026-11-18
+
+### Added
+- **Metric Advanced options** (PLAN 16g, spec 20-lens.md LENS-DIM-02 "Advanced"): a collapsible Advanced section in the metric editor.
+  - **Filter by**: KQL applied to this metric only, compiled by the search bar's KQL compiler into a conditional aggregate (`countIf`, `avgIf`, `quantileIf`, …). Invalid KQL stays in the box with a message.
+  - **Time shift**: presets 3h, 6h, 12h, 1d, 1w, 1M, 3M, 6M or a typed `<n><unit>` (s m h d w M y). One query reads each row once per distinct shift (`ARRAY JOIN` over a copy index), moves its time forward by the shift, and checks the window on the shifted time; each metric aggregates only its own copy. The label shows `(1d ago)`.
+  - **Reduced time range**: only the last span of the time range counts (presets 30s, 1m, 5m, 15m, 1h or typed); as in Kibana, not available with a date histogram.
+  - **Normalize by unit**: per second / minute / hour / day of the date bucket. The value is scaled by unit ÷ bucket width (`$__interval_s` in saved panels). Needs a date histogram.
+- **Metric Appearance options** (LENS-DIM-02 "Appearance"):
+  - **Value format**: Default, Number, Percent, Bytes (1024), Bits (1000), Duration (input unit ms/s/m/h) and Custom format (numeral-style pattern such as `0,0.00`, `0.0a`, `$0,0`, `0.0%`), with decimals. It applies to tooltips and axis ticks on XY charts, and to the Grafana unit and decimals on metric, table and pie charts and exported dashboard panels.
+  - **Series color**, used when the chart has no breakdown.
+  - **Axis side** Left / Auto / Right on unstacked line, area and bar charts, which then get a right axis with its own scale and format. Exported panels set `axisPlacement`.
+- Format, colour and axis side are display-only and don't re-run the query.
+
+---
+
+## [0.37.0] — 2026-11-18
+
+### Added
+- **Date histogram interval on the horizontal axis** (#16e, LENS-DIM-05; user request). The date histogram editor has a Field picker (date fields), a `Customize time interval` switch and a `Minimum interval` box: presets Millisecond … Year or a typed `<n><unit>` (`ms s m h d w M y`, e.g. `5m`, `3h`, `2w`, `1M`); invalid text shows an error and is never applied. The interval is a minimum, as in Kibana: past 500 buckets it is scaled up (same unit) and the editor says `Interval scaled to … to stay under 500 buckets`; otherwise it shows `Bucket size: …`. Months and years bucket on calendar boundaries. The interval is in the URL / saved chart; Discover's Edit visualization / Explore in Visualize carry the histogram's interval over, and Explore in Discover carries it back when Discover has the same unit. Saved dashboard panels follow the dashboard resolution but never go below the minimum (`greatest(n, $__interval_s)`), calendar units stay calendar.
+- **Date histogram advanced options** (#16e): `Include empty rows` (default on — empty buckets are filled across the whole time picker range, before only between the first and last bucket with data), `Drop partial intervals` (first / last bucket the range only partly covers is dropped from chart and table), `Bind to global time picker` (for a date field other than the view's time field; off = empty rows only between the data's first and last bucket).
+- **Intervals and Filters bucket functions** (#16f). Every bucket dimension now has a Functions grid (Date histogram, Intervals, Filters, Top values; a function without a compatible field is disabled, the field is kept when compatible). Intervals (number fields): automatic buckets of a power-of-ten width sized from the data's span with a Granularity slider (coarse ↔ fine) and Include empty rows, or `Create custom ranges` (`from ≤ x < to`, open ends, optional labels, first matching range wins). Filters: one bucket per KQL query with an optional label (empty query = `All records`); a document counts in every bucket it matches; invalid KQL stays in the box with an error and is not applied. Both work on X, as a breakdown, and as Metric / Pie "break down by"; saved panels show their labels.
+
+---
+
+## [0.36.0] — 2026-11-18
+
+### Added
+- **Formula metrics on Visualize** (#23, LENS-DIM-03; spec 20-lens.md "Formula editor"). A metric's editor has a `Quick function | Formula` switch; switching converts the quick function (`median(SeverityNumber)`, `percentile(x, percentile=95)`, `count()`). Formulas combine aggregations with `+ - * /`, parentheses and numbers, e.g. the error rate `count(kql='SeverityText : error') / count()`.
+- Functions: `count([field], kql=)`, `average`, `sum`, `min`, `max`, `median`, `percentile(field, percentile=95)`, `unique_count` (all with an optional `kql='…'` filter), and math `abs`, `round(x, decimals)`, `floor`, `ceil`, `sqrt`, `exp`, `log(x, base)`, `pow`, `mod`, `clamp`, `pick_max`, `pick_min`, `defaults`. Field names that are not plain identifiers are written in backticks.
+- Editor: autocomplete for functions (full signature + description) and fields, auto-closed brackets and quotes, an error list with a `⚠ N errors` badge, function reference (📖), word-wrap and expand toggles. Applied on blur or Ctrl+Enter, only when valid. Division by zero gives an empty value, not ∞.
+
+### Security
+- Formulas never reach SQL as text: they are parsed into an AST with a whitelist of functions, operators and named arguments; field references resolve through the metric's field map whose SQL expressions `sanitizeLens` checks against the discovered fields (same rule as a quick function's field), and are emitted with `quoteIdentifier`; numbers are lexer-restricted; `kql=` filters go through the existing KQL compiler (and in saved dashboard panels `$` in them is written as `\x24`, so no macro / variable expansion). Length (1,000 chars), node (200) and depth (32) limits.
+
+---
+
+## [0.35.0] — 2026-11-18
+
+### Added
+- **Loading bar** (SHARED-PERF-01): a thin indeterminate bar under the toolbar on Discover (list + histogram queries) and Visualize (field discovery + chart query). Zero-height, so it never shifts the layout; respects reduced motion.
+- **Slow query chip with Cancel** on Discover: after 2 s a "Still running · Ns" chip appears; Cancel stops waiting for the list and histogram queries (previous results stay, no error banner) and leaves a dismissible "Query cancelled" notice until the next run.
+- **Approximation label on Visualize**: a chart with a Unique count metric says "Unique counts are approximate (ClickHouse uniq)."
+
+### Changed
+- The map keys popover caption reads "Discovered from N sample records." (was "N records"), matching the field statistics popover.
+
+---
+
+## [0.34.0] — 2026-11-18
+
+### Added
+- **Field statistics tab on Discover** (#22, DISC-FIELDSTATS-01; spec 10-discover.md). A `Documents | Field statistics` switch in the results toolbar. The tab lists every field of the data view, sorted by name: type icon · name · `Documents (%)` (sampled documents with a value) · `Distinct values` · `Distributions` (keyword: bar strip of the top values + `N categories` / `top 10 of N categories`; number: 10-bucket density sparkline with min and max labels; an eye switch hides the column) · Visualize action (same Lens hand-off as the field popover). Rows expand to Documents stats (count, %, distinct), Summary (min / median / max for numbers), Top values (count and %, Filter for / Filter out) and, for numbers, a distribution chart. Name filter; 25 fields per page.
+- Stats follow the page's query, filters and time (same 5,000 most-recent-rows sample as the field popover), so the tab and the popover agree.
+- New diagnostics op `fieldStats` ("Field statistics").
+
+---
+
+## [0.33.0] — 2026-11-18
+
+### Added
+- **Time field on the Configuration page's shared data views** (#16d). Shared views get the same column mapping as Create data view: the table's columns are listed (debounced lookup of the typed datasource / database / table, falls back to typed names when the table can't be listed), a dedicated Timestamp field picker, and every other mapping chosen from the table's columns. The time field stays editable after creation (shared views here, personal views through Edit data view).
+- **Converted time fields** (#16d). Besides Date / DateTime columns, the Timestamp field picker lists numeric columns (read as epoch seconds / ms / µs / ns, with an Epoch unit picker; the unit is guessed from one sample value) and text columns (parsed with `parseDateTime64BestEffortOrNull`, no-zone text read as UTC). A converted choice is flagged in the picker (ClickHouse converts every row; no time-index use). Stored as `timestampFormat` on the view (unset = native).
+- Every query reads the time field through one function, `timeExpr` (`src/sql/timeExpr.ts`): time filter, histogram, grid sort, detail lookup, surrounding documents, field samples / top values / numeric stats, Map-key sampling and the Lens date histogram. A native column produces byte-identical SQL to before.
+
+### Changed
+- On a converted view the raw epoch / text column is an ordinary field: the detail drawer shows it as a number / text, and the grid's Time cell (the converted time) has no filter actions (it can't be compared with the raw column).
+- Create data view: the Advanced column mapping no longer repeats the Timestamp field (one picker, with conversion).
+
+### Security
+- `buildColumnsQuery` / `buildTablesQuery` now quote the database and table as string literals (`quoteString`); the Configuration page runs them on admin-typed names. The time sample query quotes column and table through `quoteIdentifier` / `tableRef`. `timestampFormat` from stored config is checked against the enum (unknown = native) and never inserted into SQL.
+
+---
+
+## [0.32.0] — 2026-11-18
+
+### Added
+- **Data view picker on Visualize** (#16b, LENS-AUTO-01 gap; spec 20-lens.md "Search bar: Data view …"). The same picker as Discover sits in the Visualize toolbar. Switching keeps the query and time; the chart keeps only dimensions on fields the new view has (re-validated with `sanitizeLens` once that view's fields are discovered, and written back to the URL); filters follow D7 — pinned pills are enabled only on the table they were pinned on, other pills arrive disabled on a view of a different table (kept as-is on a view of the same table). The URL now always names the view (`ds`), so Explore in Discover and reloads land on it.
+- **Visualize applies the URL's data view** (`ds`), like Discover; it used to chart whatever view was last active.
+- **Pinned filters on Visualize** (D7): a Visualize URL without `filters` gets the stored pins, like Discover.
+- **"Explore in Visualize" button in the Discover toolbar** (#16c). Same link as the histogram's Edit visualization (Bar over time with the current breakdown), or an empty workspace for a view without a time field; carries query, filters, time (relative stays relative) and data view.
+- **Visualize opened without a search context** (Grafana's side-menu entry is a static link) restores the tab's last query, filters, time and data view (session storage `clickhouse-observe.lastSearch`, written by Discover and Visualize), then the view's draft chart.
+
+### Changed
+- `useFieldDiscovery` also returns `fieldsFor` (the `discoveryKey` of the table `fields` belong to); Visualize waits until it matches the active view, so a switch never compiles the new table with the previous table's fields.
+- The Lens draft is saved only once the view's fields are in (sanitized chart), never mid-switch.
+
+### Fixed
+- **Discover link to a different data view lost its query and filters** (pre-existing): opening a link whose `ds` differed from the stored active view was treated as a user view switch, which resets query and filters to the pins. The reset now waits until the link's view is active.
+- **Visualize view switch never applied** after the page settled on its entry view (`ds`, filter disabling and chart re-validation were skipped).
+---
+
+## [0.31.1] — 2026-11-18
+
+### Security
+- **SQL injection through shared links and saved searches** (pre-existing). A Discover URL's `cols` (and a saved search's columns) carried each column's `sqlExpr` and `key`, which `buildLogsQuery` emitted verbatim as `${sqlExpr} AS ${key}`; the URL `sort` column and direction reached `ORDER BY` the same way. A crafted link could run arbitrary SELECTs (e.g. `system.users`) as the datasource user. Restored columns are now rebuilt from trusted sources (`sanitizeColumns`, `src/data/columns.ts`): core columns from the view mapping, discovered fields by id, pinned columns by id, otherwise only a plain column reference (identifier, well-formed Map accessor, dotted path) with a regenerated alias and a checked type. The query builder additionally never emits a non-identifier alias or a non-column-reference expression (`extraColumnSelects`), accepts only an identifier as the sort column (else the default sort) and only `asc`/`desc`. The surrounding-documents page uses the same sanitizer (strict mode).
+
+---
+
+## [0.31.0] — 2026-11-18
+
+### Added
+- **Surrounding documents (DISC-DOC-02).** "View surrounding documents" in the document detail panel opens `context/<dataViewId>/<docId>` (breadcrumb `Discover / Surrounding documents`, title `Documents surrounding #<id>`): the anchor document highlighted in pale yellow, 5 newer documents above and 5 older below, `Load [5] newer documents` / `Load [5] older documents` with an editable step (up to 500 per side), and a status line ("7 newer documents · no more newer documents"). The search query is dropped; filters come along disabled (struck through) and can be re-enabled; Discover's columns are kept. Documents sharing a timestamp are ordered by a row id, so paging never skips or repeats one. The page is not bound to the time picker. Rows open the same detail panel, where "View surrounding documents" re-anchors on that document; the breadcrumb returns to Discover with its original query and filters.
+
+---
+
+## [0.30.0] — 2026-11-18
+
+### Added
+- **Histogram legend ⋮ menu.** Hovering (or keyboard-focusing) a legend row shows ⋮; it opens a popover titled with the value with `Filter for` / `Filter out` (from the shared action registry). Focus moves into the popover; Escape or a click outside closes it. Shift-click still opens the same popover.
+- **Hidden legend series show an eye-slash icon** instead of their colour swatch; legend rows expose `aria-pressed` (shown / hidden) and the legend is a labelled list ("Histogram legend").
+
+### Changed
+- **Breakdown picker label reads `Breakdown by <field>`** (`Breakdown by Severity` for the severity breakdown); `No breakdown` until one is chosen. The trigger has `aria-expanded`, the list is a labelled dialog with a labelled search box, the chosen entry has `aria-current`, and Escape closes it and returns focus to the trigger.
+- **Ctrl/Cmd+click on a legend entry hides that series** (tooltip wording; behaviour unchanged: a second Ctrl+click shows it again).
+
+### Fixed
+- The synthetic `other` series of a field breakdown could be "filtered" from the legend (shift-click) or a bar-segment click, adding a pill for the literal value `other`. It no longer offers filter actions anywhere (right-click bucket actions already excluded it).
+- Hidden legend series were kept when the breakdown changed, so a series isolated under one field could hide every series of the next. Changing the breakdown (field or mode) now clears hidden / hovered series and closes the legend menu.
+
+---
+
+## [0.29.0] — 2026-11-18
+
+### Added
+- **Top values: Rank by and Rank direction.** Rank by Count of records (default), Alphabetical, or a Custom metric (any metric of the chart); ascending or descending. Needed to answer "least common" and "first alphabetically" questions.
+- **Top values: "Group remaining values as Other".** Values outside the top N collapse into one `Other` value so totals stay complete.
+- **Top values: "Include documents without this field".** Rows without the field appear as `(missing)` instead of being dropped.
+- **Top values: Include values / Exclude values with "Use regular expression".** One value or pattern per line; regex patterns are full-match (`match(expr, '^(?:p)$')`).
+
+### Changed
+- **Lens URL/state validation covers the new options.** `decodeLens` rebuilds each top-values bucket from known, well-typed fields only (`cleanTerms`); lists are capped at 50 entries of 200 characters; `sanitizeLens` resets a rank metric that no longer exists.
+
+---
+
+## [0.28.0] — 2026-11-18
+
+### Added
+- **Filter builder: greater or equal, less than, is between, is not between.** The spec lists these operators; the builder only had is / is not / one of / exists / contains. New `FilterOp`s `gte`, `lt`, `between`, `not_between` (bounds in `values: [low, high]`, inclusive), with labels, negate pairing (gte <-> lt, between <-> not_between) and pill rendering (`NOT` badge for not-between). `samePill` compares a between pair in order. Bounds are validated in the form (numbers for number fields and Map keys, dates for time fields, From <= To, with a message) and again in SQL: an invalid, missing or empty bound skips the pill (matches nothing; not_between matches everything) instead of sending `BETWEEN '1s' AND '5s'` to ClickHouse. A Map value is read as `toFloat64OrNull(toString(col))` (works for `Map(String, String)` and `Map(String, Float64)`; `'9' < '10'`), and there `lt` / `not_between` are `NOT ifNull(positive, 0)` so rows with a missing or non-numeric key fall on exactly one side of an include / exclude pair.
+- **Filter builder: live Preview line** showing the pill text before it is added.
+
+### Changed
+- **Filter builder: operator list depends on the field type.** Ranges only for number / time / unknown scalars and Map keys (never a whole Map / JSON / Tuple / Array column); substring match not for number / time (ILIKE needs a string). An edited pill keeps its own operator even if the type would not offer it.
+- **Filter builder: Value stays disabled ("Please select operator first...") until an operator is picked.** The operator no longer defaults to "is"; Add filter is enabled only when the draft is complete (field, operator, and the values the operator needs). Matches the spec.
+- Editing a pill now keeps its `pinned` flag as well as id / disabled.
+
+---
+
+## [0.27.0] — 2026-11-18
+
+### Added
+- **Typed time shorthand next to the time picker** (`-7d`, `-30m`, `now-1h`, `td`, `yd`, `tw`, `tm`, `ty`): Enter or Update applies it; relative ranges stay relative in the URL (`from=now-7d`). Spec DISC-TIME-01 gap (`src/utils/timeShorthand.ts`, `src/components/TimeShorthandInput.tsx`).
+- **Duration badge** (`~7d`, `~17h`) beside the picker showing the window length.
+- **Pending-time cue**: typed-but-unapplied shorthand shows a green Update button (DISC-TIME-02 dirty state for time).
+### Changed
+- **URL `from`/`to` also accept ISO-8601 with an explicit zone** (`Z` or `+hh:mm`, as Kibana writes `_g.time`); the plugin still writes epoch ms. Zone-less/date-only/non-ISO strings and invalid `now…` expressions are dropped instead of guessed.
+- Shorthand units s/h/d/w/y are case-insensitive (`m` minutes vs `M` months are not); overflowing counts are rejected. The badge uses the larger unit from 2 of it (`~36h`, `~90m`).
+
+---
+
+## [0.26.1] — 2026-11-18
+
+### Security
+
+- **Quoted identifiers escape backslashes.** ClickHouse treats `\` as an escape inside `"quoted"` identifiers, so a field name ending in `\"` (e.g. a filter pill in a shared link) could close the identifier early and append SQL that the viewer then ran. `quoteIdentifier`, dotted paths and table references now escape backslashes before doubling quotes, and the trusted-expression check mirrors ClickHouse's lexer. Found by the security review of PR 19.
+
+---
+
+## [0.26.0] — 2026-11-18
+
+### Added
+
+- **Save a Visualize chart.** Save opens "Save Lens visualization": title (suggested from the chart), description, add to an existing or new dashboard or none, and add to the panel library. The panel runs the same query on the ClickHouse datasource as a core Grafana panel (time series, bar chart, stat, pie, table) and follows the dashboard's time picker. Spec LENS-SAVE-01.
+- **Unsaved charts survive a refresh.** The chart is kept in the URL and in this tab's session, so opening Visualize again restores it.
+
+---
+
+## [0.25.0] — 2026-11-18
+
+### Added
+
+- **Visualize a field from Discover.** The field popover's Visualize button opens the Visualize page with the chart for that field, keeping the query, filters, time range and data view. Spec LENS-INTERACT-02 / DISC-SIDEBAR-02.
+- **Edit visualization from the histogram.** ✎ in the histogram toolbar opens it on the Visualize page as a bar chart of Count of records over time, split by the current breakdown. Spec DISC-CHART-03.
+- **Explore in Discover from a chart.** Opens Discover in a new tab with the same query, filters, time and data view, and the chart's top-values fields as table columns. Spec LENS-INTERACT-02.
+
+### Changed
+
+- **"Edit query in Discover" is now "Explore in Discover"** and also carries the data view and columns.
+
+---
+
+## [0.24.0] — 2026-11-18
+
+### Added
+
+- **Click a chart to filter (Visualize).** One click on a bar or point adds a filter for its value and re-runs; when the segment carries several values (category and breakdown, or a time bucket and breakdown), "Select filters to apply" lists them all ticked, with Cancel / Apply. Spec LENS-INTERACT-01.
+- **Legend actions.** Click a legend item to hide or show its series; ⋮ → Filter for / Filter out. Spec LENS-INTERACT-01.
+- **Brush to zoom** on time charts sets the time range, as in Discover. Spec LENS-INTERACT-01.
+- **Filter bar on the Visualize page.** The same filters as Discover (shared through the URL), editable in place.
+
+### Changed
+
+- **Bar, line and area charts on the Visualize page are drawn by the plugin** (so a single click can filter); Metric, Table and Pie still use Grafana's panels.
+
+---
+
+## [0.23.0] — 2026-11-18
+
+### Added
+
+- **Dimension editor on the Visualize page.** Click a dimension to edit it: pick a quick function (Average, Count, Maximum, Median, Minimum, Percentile, Sum, Unique count) and a compatible field, set the percentile, rename it, or change how many top values to show. Changing the function keeps the field when it still fits; the name follows the function until you type your own. Spec LENS-DIM-02.
+- **"+ Add or drag-and-drop a field" slots** in each dimension group now add a dimension and open its editor. Spec LENS-DIM-01.
+
+---
+
+## [0.22.0] — 2026-11-17
+
+### Added
+
+- **One-menu chart type switcher on the Visualize page.** Open "Chart type", optionally type to filter ("Search visualizations"), pick — the chart re-renders with its fields remapped; query, filters and time stay as they are. Arrow keys, Enter and Esc work. Spec LENS-TYPE-01.
+- **Stacked / Percentage / Unstacked** control for bar and area charts. Spec LENS-TYPE-01.
+
+### Changed
+
+- **Switching a single-number Metric to Bar** now draws bars over time instead of an empty axis.
+
+---
+
+## [0.21.0] — 2026-11-17
+
+### Added
+
+- **Visualize page (Lens).** Add fields from the list (or drop them on the workspace) and the chart builds itself: Records or a number field → line over time, a keyword → top 9 values as stacked bars, a second keyword → breakdown, a further number → another metric (median by default). Uses the same search, filters and time range as Discover. Specs LENS-START-01, LENS-AUTO-01.
+- **Suggestions strip.** Cards under the chart switch to alternatives in one click — a single-number Metric per metric, Area, Bar percentage, Pie, Table and a flip that swaps the axis and breakdown. Spec LENS-SUGG-01.
+- **Dimension groups** named per chart (Horizontal axis / Vertical axis / Breakdown, Rows / Metrics, Primary metric / Break down by, Slice by / Size by), each dimension removable. Spec LENS-DIM-01 (display).
+- **The visualization is kept in the URL**, so a refresh or a shared link shows the same chart.
+
+---
+
+## [0.20.0] — 2026-11-17
+
+### Added
+
+- **Pin fields in the log detail panel.** Pinned fields stay at the top while you step through logs (per browser tab and table). Spec DISC-DOC-01.
+- **"Hide null fields" toggle and a field type filter** in the log detail panel. Spec DISC-DOC-01.
+- **First / last log on this page buttons** next to previous / next. Spec DISC-DOC-01.
+- **"Filter to rows where X has any value"** on each detail-panel field. Spec DISC-DOC-01.
+
+### Changed
+
+- **The detail panel lists 25 fields per page** (was 50), as in the spec.
+
+---
+
+## [0.19.0] — 2026-11-17
+
+### Added
+
+- **Right-click actions on histogram bars.** A pinned popover shows the bucket time, a checkbox per series with its count, "Filter by time" (zoom to the bucket) and "Filter N selected series" (one "is one of" filter for several series). The hover tooltip says "Right-click to show actions". Spec DISC-CHART-01.
+- **Histogram caption with the absolute time range** and the effective interval, e.g. "(interval: Auto - 3 hours)". Spec DISC-CHART-01.
+
+---
+
+## [0.18.0] — 2026-11-17
+
+### Added
+
+- **Field list type filter.** A filter button next to the search lists every field type with its count; the button shows how many types are active. Spec DISC-SIDEBAR-01.
+- **Popular fields.** Fields you add as columns or filter on from the list are grouped at the top, most-used first, remembered per browser and table. Spec DISC-SIDEBAR-01.
+- **Collapsible field groups with counts.** Selected, Popular and Available fields each collapse and show a count badge. Spec DISC-SIDEBAR-01.
+
+### Changed
+
+- **Field search reads "Search field names"; the row button is named "Add <field> as column" / "Remove <field> column"** for screen readers.
+
+---
+
+## [0.17.0] — 2026-11-17
+
+### Added
+
+- **Results grid keyboard navigation.** Arrow keys move between cells, Home/End jump to row edges, Ctrl+Home/End to the page corners, PgUp/PgDn change page, Enter expands the focused cell and Escape closes it. The focused cell shows its action bar. Spec DISC-TABLE-01.
+- **Expand popover on every grid cell.** Shows the full value (JSON pretty-printed) with Filter for, Filter out and Copy value. Opened from the new Expand button on the cell action bar or with Enter. Spec DISC-TABLE-02.
+- **Grid display options.** Density (Compact / Normal / Expanded) and body cell lines (1, 2, 3, 5 or Auto), remembered per browser. Spec DISC-TABLE-01.
+
+### Changed
+
+- **"Wrap lines" switch replaced by Display options** (body cell lines "Auto" = wrap). The body cell now shows 3 lines by default (was 2).
+- **Enter on the grid expands the focused cell** instead of opening the row detail panel; Shift+Enter (or the row's Open detail button) opens the detail panel.
+
+---
+
+## [0.16.0] — 2026-11-17
+
+### Added
+
+- **Field stats popover: numeric distribution.** Numeric fields get a "Top values | Distribution" toggle; Distribution shows min, median and max and a 10-bucket histogram of the sample. Spec DISC-SIDEBAR-02.
+- **Field stats popover: "Break down histogram by this field".** One click in the popover header stacks the histogram by that field (same as picking it in the breakdown menu). Spec DISC-SIDEBAR-02.
+
+### Changed
+
+- **Field stats are computed from the 5,000 most recent matching records** (was 500), with the caption "Calculated from N sample records."; KQL autocomplete still samples 500. An empty result now reads "No field data for the current search".
+- **Dev fixture `spec_logs` carries OTel severity numbers** (debug 5, info 9, warn 13, error 17) so numeric statistics can be tested.
+
+---
+
+## [0.15.0] — 2026-11-17
+
+### Added
+
+- **One action registry for value and field actions (`src/actions/registry.ts`).** Filter for / filter out / copy, and field exists / does-not-exist, are defined once and used by the results grid, the log detail drawer, the field stats popover, the field list and the histogram breakdown popover, so wording, icons and behaviour are identical everywhere. Buttons now carry specific accessible names ("Filter for Service: payments") with the short shared tooltip. Spec SHARED-ACTION-01.
+
+### Changed
+
+- **Field list "filter out rows that have this field" creates a "does not exist" pill** instead of an "is empty" pill — the same rows, clearer label, and it works for Map/JSON fields too.
+
+---
+
+## [0.14.0] — 2026-11-17
+
+### Added
+
+- **Pin filters across pages.** The pill menu has "Pin across pages" / "Unpin"; pinned pills show a pin icon and follow you to any page opened without filters, to saved searches and across data views (disabled on a view that reads a different table). Editing or excluding a pinned pill updates the pin and deleting it unpins it; disabling it or "Clear all" only affect the current page. Pin flags inside someone else's link are ignored. Spec DISC-FILTER-01.
+
+---
+
+## [0.13.0] — 2026-11-17
+
+### Added
+
+- **Matched terms are highlighted in result cells.** Terms from the committed KQL query and the enabled positive filters are marked in the grid (bare terms in the message column, `field:value` terms in that field's column; negated, exists and range terms are never marked), so it's visible why a row matched. Spec DISC-SEARCH-02.
+- **"Update" cue for an edited query.** While the text in the KQL bar differs from the query the results reflect, the search icon becomes a labelled "Update" button. Spec DISC-SEARCH-02.
+
+---
+
+## [0.12.0] — 2026-11-17
+
+### Added
+
+- **Shared autocomplete service (`src/autocomplete/service.ts`).** Value and Map-key suggestions for every input now come from one place, scoped to the current time range, search and filters; `rankFields` provides context-filtered field suggestions (prefix matches first, type kept for the icon) for the upcoming Visualize field pickers. The Logs page's two duplicated lookup callbacks now use it. Spec SHARED-AUTOCOMPLETE-01.
+
+---
+
+## [0.11.0] — 2026-11-17
+
+### Added
+
+- **Interval and breakdown are part of the shareable URL (`interval`, `bd`).** A shared link now reproduces the histogram bucket size and breakdown, not just search, filters, columns, sort and time. A field breakdown is stored by its stable field id and resolved once field discovery finishes; a field that no longer exists falls back to the view default. Spec SHARED-STATE-02.
+- **Pinned filters.** Filter pills can carry `pinned: true`; pinned pills are kept in per-tab session storage, applied to any app page opened without them, and survive switching data views — the same behaviour as Kibana's global filters. (The pin/unpin menu item arrives with DISC-FILTER-01.) Spec SHARED-STATE-01.
+- **`buildAppPageUrl` (`src/state/sharedSearch.ts`)** builds a link to another app page carrying the whole search context — the hand-off mechanism the upcoming Visualize page uses.
+
+---
+
+## [0.10.1] — 2026-11-17
+
+### Added
+
+- **Deterministic test fixture, provisioned dev datasource and data views.** `scripts/clickhouse-init/04_spec_fixture.sql` creates `default.spec_logs` (41,520 rows over a fixed 2026-01-01..08 UTC window, no TTL, with a known payments incident), and `provisioning/` now provisions the ClickHouse datasource plus two shared data views. The previous seed data was relative to container start and aged out, so e2e tests could not assert exact counts.
+- **Spec-driven development docs.** `docs/spec/` holds the feature spec split per section; `docs/dev/` holds the feature queue, progress log, decisions and test matrix so work can resume across sessions (see `CLAUDE.md`).
+- **Page routing.** `App.tsx` now routes `logs` explicitly and redirects unknown paths to it (keeping the query string), so further app pages can be added.
+
+### Fixed
+
+- **e2e suite.** `tests/appConfig.spec.ts` was create-plugin scaffolding that targeted fields this plugin never had; replaced with a real config-page test, plus a logs-page smoke test and page object (`tests/pages/LogsPage.ts`).
+
+---
+
 ## [0.10.0] — 2026-09-01
 
 ### Added
@@ -173,6 +1282,8 @@ Versions track the plugin's release history. `Unreleased` collects commits not y
 - The drawer's warnings computation ran twice per rail row per render (once for grouping, once per
   row) on every tracer mutation; now computed once per root per version and shared.
 
+---
+
 ## [0.6.0] — 2026-08-14
 
 ### Added
@@ -315,7 +1426,7 @@ Versions track the plugin's release history. `Unreleased` collects commits not y
 - `hasToken()` (used in free-text/body search) throws a ClickHouse error on any search term containing a separator character — `-`, `.`, `:`, `/`, or a space, all common in log search (`req-59`, `1.2.3.4`) — failing the whole search instead of matching. Removed: it was also redundant whenever it didn't throw, since the adjacent case-insensitive `ILIKE` match already covers everything a case-sensitive whole-token `hasToken` match could find.
 - The ClickHouse datasource resolves (never rejects) its query response even when a query failed server-side — the failure surfaces via `DataQueryResponse.error`/`.errors` alongside an empty/partial result, not by throwing. Nothing in this plugin checked those fields, so every ClickHouse error (bad SQL, a query hitting its execution-time budget, permissions) silently looked like "0 results" instead of a catchable error — including every timeout guardrail already in this codebase, whose whole point was to fail loudly rather than return a wrong-looking answer. Fixed at the single chokepoint all queries run through.
 
-
+---
 
 ## [0.4.8] — 2026-08-04
 

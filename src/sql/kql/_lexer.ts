@@ -38,6 +38,8 @@ export interface Token {
   start: number;
   /** Byte offset one past the last character. */
   end: number;
+  /** QUOTED only: the input ended before the closing quote (a phrase still being typed). */
+  unclosed?: boolean;
 }
 
 /**
@@ -82,8 +84,10 @@ export function lex(input: string): Token[] {
       }
       if (i < input.length) {
         i++; // consume closing "
+        tokens.push({ type: 'QUOTED', value, start, end: i });
+      } else {
+        tokens.push({ type: 'QUOTED', value, start, end: i, unclosed: true });
       }
-      tokens.push({ type: 'QUOTED', value, start, end: i });
       continue;
     }
 

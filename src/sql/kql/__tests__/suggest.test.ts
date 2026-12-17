@@ -11,11 +11,10 @@ const fields: FieldModel[] = [
 
 describe('getSuggestions', () => {
   // ── Empty query ────────────────────────────────────────────────────────────
-  it('empty query → not suggestion + all field suggestions', () => {
+  it('empty query → all field suggestions (Kibana lists no "not")', () => {
     const { suggestions } = getSuggestions('', 0, fields);
-    expect(suggestions.length).toBe(fields.length + 1);
-    expect(suggestions[0]).toMatchObject({ type: 'conjunction', text: 'not' });
-    expect(suggestions.slice(1).every((s) => s.type === 'field')).toBe(true);
+    expect(suggestions.length).toBe(fields.length);
+    expect(suggestions.every((s) => s.type === 'field')).toBe(true);
   });
 
   // ── Partial field name ─────────────────────────────────────────────────────
@@ -84,11 +83,10 @@ describe('getSuggestions', () => {
   });
 
   // ── After field + space → operators ────────────────────────────────────────
-  it('after "SeverityText " → operator suggestions', () => {
+  it('after "SeverityText " → operators, then and/or (Kibana order)', () => {
     const q = 'SeverityText ';
     const { suggestions } = getSuggestions(q, q.length, fields);
-    expect(suggestions.length).toBeGreaterThan(0);
-    expect(suggestions.every((s) => s.type === 'operator')).toBe(true);
+    expect(suggestions.map((s) => s.text)).toEqual([':', ':*', 'and', 'or']);
   });
 
   it('operator ":" has insert-text ": "', () => {
@@ -175,11 +173,10 @@ describe('getSuggestions', () => {
   });
 
   // ── After conjunction → field suggestions ─────────────────────────────────
-  it('after "level:error and " → not + field suggestions', () => {
+  it('after "level:error and " → field suggestions only', () => {
     const q = 'SeverityText:error and ';
     const { suggestions } = getSuggestions(q, q.length, fields);
-    expect(suggestions[0]).toMatchObject({ type: 'conjunction', text: 'not' });
-    expect(suggestions.slice(1).every((s) => s.type === 'field')).toBe(true);
+    expect(suggestions.every((s) => s.type === 'field')).toBe(true);
   });
 
   it('after "level:error and se" → field suggestions filtered by "se"', () => {
@@ -319,6 +316,105 @@ describe('getSuggestions', () => {
       expect(valueContext?.fieldName).toBe('LogAttributes.k8s.pod.name');
       expect(valueContext?.sqlExpr).toBe("LogAttributes['k8s.pod.name']");
       expect(valueContext?.prefix).toBe('pod-');
+    });
+  });
+
+  // ── Parentheses, value lists and phrases (Kibana interaction map, round 12) ──
+  describe('brackets and phrases', () => {
+    const vals = [
+      { value: 'error', count: 5 },
+      { value: 'warn', count: 3 },
+    ];
+    const at = (q: string, c = q.length) => getSuggestions(q, c, fields, vals);
+
+    it('"(" opens a group: fields', () => {
+      const { suggestions } = at('(');
+      expect(suggestions.length).toBe(fields.length);
+      expect(suggestions.every((s) => s.type === 'field')).toBe(true);
+    });
+
+    it('"(" with an auto-paired ")" after the caret still lists fields', () => {
+      const { suggestions } = at('()', 1);
+      expect(suggestions.some((s) => s.type === 'field')).toBe(true);
+    });
+
+    it('"field:(" lists the field values', () => {
+      const r = at('SeverityText:(');
+      expect(r.valueContext?.fieldName).toBe('SeverityText');
+      expect(r.suggestions.map((s) => s.text)).toEqual(['"error"', '"warn"']);
+    });
+
+    it('"field:(" with the closing paren already there keeps it', () => {
+      const q = 'SeverityText:()';
+      const r = getSuggestions(q, 14, fields, vals);
+      expect(r.suggestions[0]).toMatchObject({ replaceStart: 14, replaceEnd: 14 });
+    });
+
+    it('"field:(er" filters list values by the typed prefix', () => {
+      const r = at('SeverityText:(er');
+      expect(r.valueContext?.prefix).toBe('er');
+      expect(r.suggestions.map((s) => s.text)).toEqual(['"error"']);
+      expect(r.suggestions[0]).toMatchObject({ replaceStart: 14, replaceEnd: 16 });
+    });
+
+    it('after a value inside a list: and/or only', () => {
+      expect(at('SeverityText:("error" ').suggestions.map((s) => s.text)).toEqual(['and', 'or']);
+      expect(at('SeverityText:(error ').suggestions.map((s) => s.text)).toEqual(['and', 'or']);
+    });
+
+    it('after "or" inside a list: values again, not fields', () => {
+      const r = at('SeverityText:("error" or ');
+      expect(r.valueContext?.fieldName).toBe('SeverityText');
+      expect(r.suggestions.every((s) => s.type === 'value')).toBe(true);
+    });
+
+    it('"not" inside a list is followed by values', () => {
+      expect(at('SeverityText:(not ').valueContext?.fieldName).toBe('SeverityText');
+    });
+
+    it('a group nested in a group lists fields, a list inside a group lists values', () => {
+      expect(at('((').suggestions.some((s) => s.type === 'field')).toBe(true);
+      expect(at('(Body:x and SeverityText:(').valueContext?.fieldName).toBe('SeverityText');
+    });
+
+    it('after a closed value list the query goes on with and/or', () => {
+      expect(at('SeverityText:(error) ').suggestions.map((s) => s.text)).toEqual(['and', 'or']);
+      expect(at('(Body:x) ').suggestions.map((s) => s.text)).toEqual(['and', 'or']);
+    });
+
+    it('an open phrase after "field:" suggests values and swallows the auto-paired closing quote', () => {
+      const q = 'SeverityText:"er"';
+      const r = getSuggestions(q, 16, fields, vals);
+      expect(r.valueContext?.prefix).toBe('er');
+      expect(r.suggestions[0]).toMatchObject({ text: '"error"', replaceStart: 13, replaceEnd: 17 });
+    });
+
+    it('an open phrase inside a value list suggests that field\'s values', () => {
+      expect(at('SeverityText:("error" or "w').suggestions.map((s) => s.text)).toEqual(['"warn"']);
+    });
+
+    it('a free-text phrase (no field) suggests nothing', () => {
+      expect(at('"some text').suggestions).toEqual([]);
+    });
+
+    it('a closed phrase value is followed by and/or (no "not")', () => {
+      expect(at('SeverityText:"error" ').suggestions.map((s) => s.text)).toEqual(['and', 'or']);
+    });
+
+    it('range operators only for number/date fields', () => {
+      const withNum = [...fields, { id: 'col:d', name: 'duration', displayName: 'duration', sqlExpr: 'duration', type: 'number' as const, source: 'column' as const }];
+      expect(getSuggestions('SeverityText ', 13, withNum).suggestions.map((s) => s.text)).toEqual([':', ':*', 'and', 'or']);
+      expect(getSuggestions('duration ', 9, withNum).suggestions.map((s) => s.text)).toEqual([':', '<=', '>=', '<', '>', ':*', 'and', 'or']);
+    });
+
+    it('a stray word after a complete value suggests nothing', () => {
+      expect(at('SeverityText:error x').suggestions).toEqual([]);
+    });
+
+    it('accepting a field with the caret mid-word replaces the whole word', () => {
+      const q = 'Sevxyz:error';
+      const s = getSuggestions(q, 3, fields).suggestions.find((x) => x.text === 'SeverityText');
+      expect(s).toMatchObject({ replaceStart: 0, replaceEnd: 6 });
     });
   });
 });

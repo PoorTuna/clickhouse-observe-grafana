@@ -26,11 +26,16 @@ const QUERY_OP_LABELS: Partial<Record<SpanKind, string>> = {
   mapKeys: 'Map key discovery',
   jsonPaths: 'JSON path discovery',
   fieldValues: 'Field autocomplete',
+  fieldStats: 'Field statistics',
   traceLink: 'Trace link lookup',
   wizardDatabases: 'Data view setup: databases',
   wizardTables: 'Data view setup: tables',
   wizardColumns: 'Data view setup: columns',
   wizardJsonPaths: 'Data view setup: JSON paths',
+  wizardTimeSample: 'Data view setup: time sample',
+  lens: 'Visualize chart',
+  context: 'Surrounding documents',
+  export: 'CSV export',
 };
 
 /** What each query op is for — shown as a tooltip on the plain-language label above. */
@@ -44,11 +49,16 @@ const QUERY_OP_HINTS: Partial<Record<SpanKind, string>> = {
   mapKeys: 'Discovers keys inside Map-typed columns, for the sidebar.',
   jsonPaths: 'Discovers JSON paths inside JSON-typed columns, for the sidebar.',
   fieldValues: "Looks up autocomplete suggestions and a field's top values.",
+  fieldStats: 'Profiles a batch of fields over a sample for the Field statistics tab.',
   traceLink: 'Checks whether a trace datasource can resolve this row, to show "View trace".',
   wizardDatabases: 'Lists databases while setting up a data view.',
   wizardTables: 'Lists tables while setting up a data view.',
   wizardColumns: 'Lists columns while setting up a data view.',
   wizardJsonPaths: 'Discovers JSON paths while setting up a data view.',
+  wizardTimeSample: 'Reads one value of a numeric time column to guess its epoch unit.',
+  lens: 'Aggregates the data for the Visualize page chart.',
+  context: 'Fetches a document and its newer / older neighbours for the surrounding documents view.',
+  export: 'Fetches the current search (up to the export limit) for a CSV download.',
 };
 
 export type PhaseKind = 'clickhouse' | 'transport' | 'decode' | 'render' | 'build';

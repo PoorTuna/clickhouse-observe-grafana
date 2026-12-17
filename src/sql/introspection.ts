@@ -1,5 +1,7 @@
 import { SourceConfig } from '../types';
 import { configSettingsFragments, queryTimeoutFragments, withSettings } from './settings';
+import { timeExpr } from './timeExpr';
+import { coarsePrunePredicate, pruneBetween, quoteString, tableRef } from './queryBuilder';
 
 /**
  * Execution guardrail for field-discovery scans (Map keys / JSON paths) — these queries scan
@@ -25,6 +27,26 @@ function discoverySettings(config: SourceConfig): string[] {
   return queryTimeoutFragments(config);
 }
 
+/**
+ * Tuning for the whole-table JSON path list and the types sample: more threads (the paths-only read
+ * of a column with many shared-data paths is linear in rows and inverse to `max_threads`: 1.7 s at
+ * 1 thread vs 0.35 s at 8 on 500k rows), and a memory guard on the sample (~130 MB per call). Sent
+ * only while `tuning` is on: a readonly profile or a setting constraint rejects them, and the caller
+ * (FieldsContext.runTuned) then runs the same query again without. A data view's own
+ * extraQuerySettings come later and win.
+ */
+export const DISCOVERY_MAX_THREADS = 8;
+export const DISCOVERY_SAMPLE_MAX_MEMORY = 2_000_000_000;
+
+function tuningSettings(tuning: boolean | undefined, memory = false): string[] {
+  return tuning === false ? [] : [`max_threads = ${DISCOVERY_MAX_THREADS}`, ...(memory ? [`max_memory_usage = ${DISCOVERY_SAMPLE_MAX_MEMORY}`] : [])];
+}
+
+/** Whether an error says the tuning settings were refused (readonly profile, constraint, unknown setting). */
+export function isSettingsRejection(message: string): boolean {
+  return /readonly|read-only|setting_constraint|unknown_setting|unknown setting|cannot modify|should not be changed|code:\s*(115|164|452)\b/i.test(message);
+}
+
 /** All databases available on this ClickHouse server. */
 export function buildDatabasesQuery(): string {
   return `SELECT name FROM system.databases ORDER BY name`;
@@ -32,7 +54,7 @@ export function buildDatabasesQuery(): string {
 
 /** All tables (and views) in a given database. */
 export function buildTablesQuery(database: string): string {
-  return `SELECT name FROM system.tables WHERE database = '${database}' ORDER BY name`;
+  return `SELECT name FROM system.tables WHERE database = ${quoteString(database)} ORDER BY name`;
 }
 
 /**
@@ -47,11 +69,67 @@ export function buildColumnsQuery(config: SourceConfig, table: string): string {
     [
       `SELECT name, type, default_kind, default_expression, is_in_partition_key, is_in_primary_key, position`,
       `FROM system.columns`,
-      `WHERE database = '${config.database}' AND table = '${table}'`,
+      `WHERE database = ${quoteString(config.database)} AND table = ${quoteString(table)}`,
       `ORDER BY position`,
     ],
     configSettingsFragments(config)
   );
+}
+
+/** Days the sparse-key fallback widens the discovery window to (see buildDiscoveryWindowConditions). */
+export const DISCOVERY_FALLBACK_DAYS = 7;
+
+/** Hours of the most recent slice sampled first (see buildDiscoveryWindowConditions). */
+export const DISCOVERY_RECENT_HOURS = 1;
+
+/**
+ * Time bound for the unfiltered Map-key sample that feeds the field list (FieldsContext Phase D).
+ * Without one, `ORDER BY ts DESC LIMIT n` reads the whole table when the sort key doesn't start
+ * with time (measured on 50M rows: 0.35-0.45 s per column over 7 days, 1.7 s under load). Windows,
+ * tried narrowest first and widened only while a sample finds no keys and is not full:
+ *   - `recent`: the last DISCOVERY_RECENT_HOURS of the range (any 500 recent rows are enough to
+ *     discover keys, and the cost no longer grows with the range or the table; ~25 ms on 50M rows),
+ *   - `range`: the page's current time range (plus the coarse partition predicate),
+ *   - `wide`: the sparse-key fallback, the last DISCOVERY_FALLBACK_DAYS days before the range's end.
+ * Every window carries the coarse partition predicate so parts outside it are pruned. Views with
+ * no mapped time field get no bound (nothing to bound by).
+ */
+export type DiscoveryWindow = 'recent' | 'range' | 'wide';
+
+export function buildDiscoveryWindowConditions(config: SourceConfig, window: DiscoveryWindow = 'range'): string[] {
+  if (!config.columns.timestamp) {
+    return [];
+  }
+  const ts = timeExpr(config);
+  if (window === 'range') {
+    const coarse = coarsePrunePredicate(config);
+    return [`${ts} >= $__fromTime AND ${ts} <= $__toTime`, ...(coarse ? [coarse] : [])];
+  }
+  const interval = window === 'recent' ? `${DISCOVERY_RECENT_HOURS} HOUR` : `${DISCOVERY_FALLBACK_DAYS} DAY`;
+  const coarse = pruneBetween(config, `$__toTime - INTERVAL ${interval}`, '$__toTime');
+  return [
+    `${ts} >= $__toTime - INTERVAL ${interval} AND ${ts} <= $__toTime`,
+    ...(coarse ? [coarse] : []),
+  ];
+}
+
+/**
+ * Ordered windows for the field-list key sample: the recent slice (when the range is longer than
+ * it), the range itself, then the 7-day fallback (when the range is shorter than that).
+ */
+export function buildDiscoveryWindows(config: SourceConfig, rangeMs: number): string[][] {
+  if (!config.columns.timestamp) {
+    return [[]];
+  }
+  const windows: DiscoveryWindow[] = [];
+  if (rangeMs > DISCOVERY_RECENT_HOURS * 3_600_000) {
+    windows.push('recent');
+  }
+  windows.push('range');
+  if (rangeMs < DISCOVERY_FALLBACK_DAYS * 86_400_000) {
+    windows.push('wide');
+  }
+  return windows.map((w) => buildDiscoveryWindowConditions(config, w));
 }
 
 export interface KeyDiscoveryOpts {
@@ -61,6 +139,9 @@ export interface KeyDiscoveryOpts {
    *  search/filters, not just a bare timestamp bound. */
   conditions: string[];
   sampleSize?: number;
+  /** Sample the newest rows (default). False: any rows of the window, which stops after a few
+   *  granules instead of reading and sorting the whole window (the field list's key sample). */
+  ordered?: boolean;
 }
 
 /**
@@ -74,25 +155,31 @@ export interface KeyDiscoveryOpts {
  * still take a while to fill the sample), even though the LIMIT-bounded subquery is now the main
  * cost control.
  */
+/** Rows the sidebar's Map key browse samples (the most recent matching rows). */
+export const MAP_KEYS_SAMPLE_SIZE = 500;
+
 export function buildMapKeysQuery(
   config: SourceConfig,
   mapColumn: string,
   opts: KeyDiscoveryOpts
 ): string {
-  const { table, conditions, sampleSize = 500 } = opts;
-  const tbl = `"${config.database}"."${table}"`;
-  const tsCol = config.columns.timestamp;
+  const { table, conditions, sampleSize = MAP_KEYS_SAMPLE_SIZE, ordered = true } = opts;
+  const tbl = tableRef(config, table);
+  const tsCol = timeExpr(config);
   const condClause = conditions.length > 0 ? `  WHERE ${conditions.join(' AND ')}` : null;
   return withSettings(
     [
       `WITH sample AS (`,
-      `  SELECT ${mapColumn} AS m`,
+      // Only the keys subcolumn is read, never the values (often most of a Map's bytes).
+      `  SELECT ${mapColumn}.keys AS ks`,
       `  FROM ${tbl}`,
       condClause,
-      tsCol ? `  ORDER BY ${tsCol} DESC` : null,
+      tsCol && ordered ? `  ORDER BY ${tsCol} DESC` : null,
       `  LIMIT ${sampleSize}`,
       `)`,
-      `SELECT DISTINCT arrayJoin(mapKeys(m)) AS k, (SELECT count() FROM sample) AS total`,
+      // The '' sentinel keeps `total` visible when the sample has rows but no keys (a simply empty
+      // column), so callers can tell that apart from an empty window; consumers drop empty keys.
+      `SELECT DISTINCT arrayJoin(arrayConcat(ks, [''])) AS k, (SELECT count() FROM sample) AS total`,
       `FROM sample`,
     ],
     [...discoverySettings(config), ...configSettingsFragments(config)]
@@ -105,6 +192,8 @@ export function buildMapKeysQuery(
 export interface JsonPathDiscoveryOpts {
   /** Table to read from (e.g. config.logsTable). */
   table: string;
+  /** Send the discovery tuning settings (default true); false for the retry after a settings rejection. */
+  tuning?: boolean;
 }
 
 /**
@@ -147,12 +236,114 @@ export function buildJsonPathsQuery(
   jsonColumn: string,
   opts: JsonPathDiscoveryOpts
 ): string {
-  const tbl = `"${config.database}"."${opts.table}"`;
+  const tbl = tableRef(config, opts.table);
   return withSettings(
     [
       `SELECT toJSONString(distinctJSONPaths(${jsonColumn})) AS paths`,
       `FROM ${tbl}`,
     ],
-    ['optimize_functions_to_subcolumns = 1', ...discoverySettings(config), ...configSettingsFragments(config)]
+    ['optimize_functions_to_subcolumns = 1', ...discoverySettings(config), ...tuningSettings(opts.tuning), ...configSettingsFragments(config)]
+  );
+}
+
+/** Rows read by the dynamic-path type sample (buildJsonPathTypesSampleQuery). */
+export const JSON_TYPES_SAMPLE_SIZE = 1000;
+
+/**
+ * Types of the *dynamic* (undeclared) paths of a JSON column, from a bounded sample: the first
+ * `JSON_TYPES_SAMPLE_SIZE` rows read (no ORDER BY, so ClickHouse stops after a few granules), as
+ * one `toJSONString(distinctJSONPathsAndTypes(...))` cell — `{"path": ["Int64"], ...}`.
+ *
+ * Exists because a dynamic path read bare (`Payload.request.duration_ms`) is a `Dynamic` value,
+ * which ClickHouse refuses in GROUP BY and in numeric aggregates (avg/sum/max/quantile) and which
+ * casts a missing value to 0 in `toFloat64`. With the sampled type the path is read as a typed
+ * subcolumn instead (`Payload.request.duration_ms.:Int64`, see jsonPathField in FieldsContext).
+ * The bare buildJsonPathsQuery above stays the source of the path *list* (whole table, metadata
+ * only); this sample also lists paths, used as the fallback when that query fails (timeout on a
+ * server without the paths-only optimization).
+ */
+export function buildJsonPathTypesSampleQuery(config: SourceConfig, jsonColumn: string, opts: JsonPathDiscoveryOpts): string {
+  const tbl = tableRef(config, opts.table);
+  return withSettings(
+    [
+      `SELECT toJSONString(distinctJSONPathsAndTypes(${jsonColumn})) AS types`,
+      `FROM (SELECT ${jsonColumn} FROM ${tbl} LIMIT ${JSON_TYPES_SAMPLE_SIZE})`,
+    ],
+    [...discoverySettings(config), ...tuningSettings(opts.tuning, true), ...configSettingsFragments(config)]
+  );
+}
+
+/** Rows read by the sampled path list (buildJsonPathsSampleQuery). */
+export const JSON_PATHS_SAMPLE_SIZE = 5000;
+
+/** Tables with fewer rows keep the exact whole-table path list: its cost is small. */
+export const SAMPLED_PATHS_MIN_ROWS = 2_000_000;
+
+/** `max_dynamic_paths` of a JSON column's type string (ClickHouse's default 1024 when not declared). */
+export function parseMaxDynamicPaths(rawType: string | undefined): number {
+  const m = /max_dynamic_paths\s*=\s*(\d+)/.exec(rawType ?? '');
+  return m ? Number(m[1]) : 1024;
+}
+
+/**
+ * Whether a JSON column's path list is read from a row sample instead of the whole table. The exact
+ * list is metadata-fast while every path is a dynamic path, but paths past `max_dynamic_paths` live
+ * in shared data and the list then reads all of it (linear in rows: ~10 s per 50M rows). Used only
+ * when the table is large and the type sample already shows more paths than `max_dynamic_paths`.
+ * The sampled list can miss a rare shared-data path: the sidebar says so and offers "Scan all
+ * fields", and a path typed into a filter or query resolves without being listed (resolveField).
+ */
+export function shouldSamplePaths(totalRows: number | undefined, samplePathCount: number, maxDynamicPaths: number): boolean {
+  return totalRows !== undefined && totalRows >= SAMPLED_PATHS_MIN_ROWS && samplePathCount > maxDynamicPaths;
+}
+
+/** A table's engine from `system.tables` (one cheap row), for the row-id lookup (sql/rowId.ts). */
+export function buildTableEngineQuery(config: SourceConfig, database: string, table: string): string {
+  return withSettings(
+    [`SELECT engine, engine_full FROM system.tables`, `WHERE database = ${quoteString(database)} AND name = ${quoteString(table)}`],
+    configSettingsFragments(config)
+  );
+}
+
+/** Row count of a table from `system.tables` (one cheap row; NULL for a view). */
+export function buildTableRowCountQuery(config: SourceConfig, table: string): string {
+  return withSettings(
+    [`SELECT total_rows FROM system.tables`, `WHERE database = ${quoteString(config.database)} AND name = ${quoteString(table)}`],
+    configSettingsFragments(config)
+  );
+}
+
+/**
+ * The paths of a JSON column seen in the first `JSON_PATHS_SAMPLE_SIZE` rows read (no WHERE, no
+ * ORDER BY: it stops after a few granules, ~0.3 s for 5000 rows whatever the table size (20k rows: 0.8 s on 300 shared paths)). Same
+ * `toJSONString` cell as buildJsonPathsQuery. See shouldSamplePaths for when it replaces that one.
+ */
+export function buildJsonPathsSampleQuery(config: SourceConfig, jsonColumn: string, opts: JsonPathDiscoveryOpts): string {
+  const tbl = tableRef(config, opts.table);
+  return withSettings(
+    [
+      `SELECT toJSONString(distinctJSONPaths(${jsonColumn})) AS paths`,
+      `FROM (SELECT ${jsonColumn} FROM ${tbl} LIMIT ${JSON_PATHS_SAMPLE_SIZE})`,
+    ],
+    [...discoverySettings(config), ...tuningSettings(opts.tuning, true), ...configSettingsFragments(config)]
+  );
+}
+
+/**
+ * One JSON path's observed type, for a chart that uses a path the discovery has not listed yet:
+ * the `dynamicType` of the first row (in `conditions`' window) where that path is set. A bounded,
+ * single-row read in place of waiting for the column's whole path list. `bareExpr` is the
+ * discovery-quoted path (quoteDottedPath), never user text.
+ */
+export function buildJsonPathTypeLookupQuery(
+  config: SourceConfig,
+  bareExpr: string,
+  opts: { table: string; conditions: string[] }
+): string {
+  const tbl = tableRef(config, opts.table);
+  const conds = [...opts.conditions, `${bareExpr} IS NOT NULL`];
+  return withSettings(
+    [`SELECT dynamicType(${bareExpr}) AS t`, `FROM ${tbl}`, `WHERE ${conds.join(' AND ')}`, `LIMIT 1`],
+    [...discoverySettings(config), ...configSettingsFragments(config)]
   );
 }

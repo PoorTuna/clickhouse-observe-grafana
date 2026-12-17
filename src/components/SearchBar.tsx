@@ -14,19 +14,25 @@
 
 import React, {
   useCallback,
+  useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   KeyboardEvent,
 } from 'react';
 import { css } from '@emotion/css';
 import { GrafanaTheme2 } from '@grafana/data';
-import { Icon, IconButton, useStyles2 } from '@grafana/ui';
+import { Button, Icon, IconButton, useStyles2 } from '@grafana/ui';
 import { useFields } from './FieldsContext';
 import { getSuggestions, resolveValueContext, Suggestion } from '../sql/kql/suggest';
 import { FieldValue } from '../sql/kql/_values';
+import { matchRecentQueries, rememberQuery } from '../sql/kql/history';
 import { KeysResult } from '../sql/keys';
 import { parseKql, KqlSyntaxError } from '../sql/kql';
+import { unknownKqlFields } from '../sql/kql/unknownFields';
+import { buildFieldIndex } from '../sql/fields';
+import { SourceConfigContext } from './App/App';
 import { errMsg } from '../errMsg';
 
 interface SearchBarProps {
@@ -34,13 +40,37 @@ interface SearchBarProps {
   onChange: (value: string) => void;
   onSearch: () => void;
   /** Page-supplied value lookup (bound to the page's own table/filters). */
-  loadValues: (sqlExpr: string) => Promise<FieldValue[]>;
+  /** `prefix` = the value text typed so far (full-range prefix lookup, R5-SAMPLING). */
+  loadValues: (sqlExpr: string, prefix?: string) => Promise<FieldValue[]>;
   /** Page-supplied Map key lookup (bound to the page's own table/filters) — same shared
    *  sql/keys.ts cache the field sidebar's FieldKeysPopover reads, so browsing a column from
    *  either surface warms the other. */
   loadMapKeys: (mapColumn: string) => Promise<KeysResult>;
   placeholder?: string;
+  /** Called with the syntax error when a commit is refused, and with null once a valid query is
+   *  committed — lets the page stop showing results of the previous query as if current. */
+  onInvalidQuery?: (message: string | null) => void;
 }
+
+/** Auto-paired openers and their closers (Kibana 9.5 pairs ( [ { and " — observed, docs/spec/kql-interactions.md). */
+const PAIRS: Record<string, string> = { '(': ')', '[': ']', '{': '}', '"': '"' };
+const CLOSERS = new Set([')', ']', '}']);
+
+/** True when `pos` is inside an open "…" phrase (odd number of unescaped quotes before it). */
+function insideQuote(text: string, pos: number): boolean {
+  let open = false;
+  for (let i = 0; i < pos; i++) {
+    if (text[i] === '\\') {
+      i++;
+    } else if (text[i] === '"') {
+      open = !open;
+    }
+  }
+  return open;
+}
+
+/** Field lists are not cut (Kibana lists every field; the dropdown scrolls). */
+const MAX_SUGGESTIONS = 500;
 
 /** Readable short labels for the autocomplete badge — replaces the old single-letter badge. */
 const SUGGESTION_TYPE_LABEL: Record<Suggestion['type'], string> = {
@@ -49,6 +79,7 @@ const SUGGESTION_TYPE_LABEL: Record<Suggestion['type'], string> = {
   value: 'value',
   mapkey: 'key',
   conjunction: 'and/or',
+  recent: 'recent',
 };
 
 export function SearchBar({
@@ -57,12 +88,21 @@ export function SearchBar({
   onSearch,
   loadValues,
   loadMapKeys,
+  onInvalidQuery,
   placeholder = 'Filter logs with KQL  ·  level:error and service:payment*  ·  responseTime > 500',
 }: SearchBarProps) {
   const styles = useStyles2(getStyles);
   const { fields } = useFields();
+  const sourceConfig = useContext(SourceConfigContext);
 
   const [inputValue, setInputValue] = useState(value);
+  // Names the query uses that the data view doesn't have (Kibana's "field doesn't exist" hint) —
+  // such a term runs as a body text search, so say so instead of silently returning nothing.
+  const fieldIndex = useMemo(() => buildFieldIndex(fields), [fields]);
+  const unknownFields = useMemo(
+    () => unknownKqlFields(inputValue, sourceConfig, fieldIndex),
+    [inputValue, sourceConfig, fieldIndex]
+  );
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [highlightIdx, setHighlightIdx] = useState(-1);
   const [open, setOpen] = useState(false);
@@ -118,6 +158,18 @@ export function SearchBar({
     return out;
   }, []);
 
+  /** Sync/async results plus the recent searches matching the typed text (listed last, as Kibana). */
+  const withRecent = useCallback((query: string, list: Suggestion[]): Suggestion[] => {
+    const recent = matchRecentQueries(query).map<Suggestion>((q) => ({
+      type: 'recent',
+      text: q,
+      insertText: q,
+      replaceStart: 0,
+      replaceEnd: query.length,
+    }));
+    return [...list.slice(0, MAX_SUGGESTIONS), ...recent];
+  }, []);
+
   const computeSuggestions = useCallback(
     async (query: string, cursor: number) => {
       const seq = ++requestSeqRef.current;
@@ -126,9 +178,10 @@ export function SearchBar({
         // Empty bar: show all fields
         const result = getSuggestions(query, cursor, fields, [], keyListsSnapshot());
         if (mountedRef.current && requestSeqRef.current === seq) {
-          setSuggestions(result.suggestions.slice(0, 12));
+          const list = withRecent(query, result.suggestions);
+          setSuggestions(list);
           setHighlightIdx(-1);
-          setOpen(result.suggestions.length > 0);
+          setOpen(list.length > 0);
           setMapKeyState(null);
         }
         return;
@@ -138,10 +191,11 @@ export function SearchBar({
       const syncResult = getSuggestions(query, cursor, fields, [], keyListsSnapshot());
 
       if (mountedRef.current && requestSeqRef.current === seq) {
-        setSuggestions(syncResult.suggestions.slice(0, 12));
+        const list = withRecent(query, syncResult.suggestions);
+        setSuggestions(list);
         setHighlightIdx(-1);
         setOpen(
-          syncResult.suggestions.length > 0 ||
+          list.length > 0 ||
             Boolean(syncResult.valueContext) ||
             Boolean(syncResult.mapKeyContext)
         );
@@ -155,15 +209,16 @@ export function SearchBar({
           clearTimeout(debounceRef.current);
         }
         debounceRef.current = setTimeout(async () => {
-          const fetched = await loadValues(vctx.sqlExpr);
+          const fetched = await loadValues(vctx.sqlExpr, vctx.prefix);
           if (!mountedRef.current || requestSeqRef.current !== seq) {
             return;
           }
           // Re-run suggestions with now-loaded values
           const withValues = getSuggestions(query, cursor, fields, fetched, keyListsSnapshot());
-          setSuggestions(withValues.suggestions.slice(0, 12));
+          const list = withRecent(query, withValues.suggestions);
+          setSuggestions(list);
           setHighlightIdx(-1);
-          setOpen(withValues.suggestions.length > 0);
+          setOpen(list.length > 0);
         }, 250);
       }
 
@@ -204,9 +259,10 @@ export function SearchBar({
         setMapKeyState({ column: mctx.column, loading: false, error: null, total: result.total });
         // Re-run suggestions with now-loaded keys
         const withKeys = getSuggestions(query, cursor, fields, [], keyListsSnapshot());
-        setSuggestions(withKeys.suggestions.slice(0, 12));
+        const list = withRecent(query, withKeys.suggestions);
+        setSuggestions(list);
         setHighlightIdx(-1);
-        setOpen(withKeys.suggestions.length > 0 || Boolean(withKeys.mapKeyContext));
+        setOpen(list.length > 0 || Boolean(withKeys.mapKeyContext));
       } catch (e) {
         if (mountedRef.current && requestSeqRef.current === seq) {
           setMapKeyState({ column: mctx.column, loading: false, error: errMsg(e), total: 0 });
@@ -215,8 +271,20 @@ export function SearchBar({
         pendingMapKeyColumnsRef.current.delete(mctx.column);
       }
     },
-    [fields, loadValues, loadMapKeys, keyListsSnapshot]
+    [fields, loadValues, loadMapKeys, keyListsSnapshot, withRecent]
   );
+
+  // Text typed before the field list arrived got no suggestions: compute them once it is here.
+  const typedWithoutFieldsRef = useRef(false);
+  useEffect(() => {
+    const input = inputRef.current;
+    if (typedWithoutFieldsRef.current && fields.length > 0) {
+      typedWithoutFieldsRef.current = false;
+      if (input && document.activeElement === input) {
+        computeSuggestions(input.value, input.selectionStart ?? input.value.length);
+      }
+    }
+  }, [fields, computeSuggestions]);
 
   // ── Input handlers ────────────────────────────────────────────────────────
 
@@ -225,11 +293,38 @@ export function SearchBar({
     setInputValue(v);
     setParseError(null); // clear a stale error as soon as the user edits the query again
     const cursor = e.target.selectionStart ?? v.length;
+    typedWithoutFieldsRef.current = fields.length === 0;
     computeSuggestions(v, cursor);
   };
 
+  // Closing the list must also cancel suggestion work still in flight (the debounced value fetch,
+  // a Map key fetch): otherwise it reopens the list after Enter / Clear (Kibana closes it).
+  const cancelPendingSuggestions = useCallback(() => {
+    requestSeqRef.current++;
+    typedWithoutFieldsRef.current = false;
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+  }, []);
+
   const applySuggestion = useCallback(
     (s: Suggestion) => {
+      if (s.type === 'recent') {
+        // Kibana: a recent search replaces the whole query, puts the caret at its end and closes the
+        // list (it does not run it).
+        cancelPendingSuggestions();
+        setInputValue(s.insertText);
+        setParseError(null);
+        setSuggestions([]);
+        setOpen(false);
+        setHighlightIdx(-1);
+        requestAnimationFrame(() => {
+          inputRef.current?.setSelectionRange(s.insertText.length, s.insertText.length);
+          inputRef.current?.focus();
+        });
+        return;
+      }
       const before = inputValue.slice(0, s.replaceStart);
       const after  = inputValue.slice(s.replaceEnd);
       const next   = before + s.insertText + after;
@@ -240,13 +335,17 @@ export function SearchBar({
       // Reposition caret after the inserted text
       const newCaret = s.replaceStart + s.insertText.length;
       requestAnimationFrame(() => {
-        inputRef.current?.setSelectionRange(newCaret, newCaret);
+        // Only while the text is still what was inserted: a fast typist may already have added
+        // characters, and moving the caret back would put the next ones before them.
+        if (inputRef.current && inputRef.current.value === next) {
+          inputRef.current.setSelectionRange(newCaret, newCaret);
+        }
         inputRef.current?.focus();
       });
       // Re-compute suggestions from the new position
       computeSuggestions(next, newCaret);
     },
-    [inputValue, computeSuggestions]
+    [inputValue, computeSuggestions, cancelPendingSuggestions]
   );
 
   // Client-side parse-before-send, same placement Kibana uses (KQLSyntaxError is thrown before
@@ -256,6 +355,7 @@ export function SearchBar({
   // that don't go through this gate — restored saved searches, dashboard export — so it stays
   // reachable there, just not from typing.
   const commit = useCallback(() => {
+    cancelPendingSuggestions();
     const trimmed = inputValue.trim();
     if (trimmed) {
       try {
@@ -264,34 +364,122 @@ export function SearchBar({
         setSuggestions([]);
         setOpen(false);
         setMapKeyState(null);
-        setParseError(e instanceof KqlSyntaxError ? e.message : String(e));
+        const message = e instanceof KqlSyntaxError ? e.message : String(e);
+        setParseError(message);
+        onInvalidQuery?.(message);
         return;
       }
     }
     setParseError(null);
+    onInvalidQuery?.(null);
+    rememberQuery(trimmed);
     setSuggestions([]);
     setOpen(false);
     setMapKeyState(null);
     onChange(inputValue);
     onSearch();
-  }, [inputValue, onChange, onSearch]);
+  }, [inputValue, onChange, onSearch, onInvalidQuery, cancelPendingSuggestions]);
+
+  // Programmatic edit (bracket pairing): same follow-up as typing — new draft, caret placed, list refreshed.
+  const editInput = (next: string, selStart: number, selEnd = selStart) => {
+    setInputValue(next);
+    setParseError(null);
+    typedWithoutFieldsRef.current = fields.length === 0;
+    // Synchronous, not in a frame callback: keys typed right after (fast typing, paste-like input)
+    // must land at the new caret, e.g. after a stepped-over closing quote.
+    const el = inputRef.current;
+    if (el) {
+      el.value = next;
+      el.setSelectionRange(selStart, selEnd);
+    }
+    computeSuggestions(next, selEnd);
+  };
+
+  // Editor-style pairing: "(" "[" and '"' insert their closer, a selection gets wrapped, typing the
+  // closer right before an identical one steps over it, Backspace inside an empty pair removes both.
+  const handlePairKey = (e: KeyboardEvent<HTMLInputElement>): boolean => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.nativeEvent.isComposing) {
+      return false;
+    }
+    const el = e.currentTarget;
+    const v = el.value;
+    const start = el.selectionStart ?? v.length;
+    const end = el.selectionEnd ?? start;
+    const before = v[start - 1];
+    const after = v[end];
+
+    if (e.key === 'Backspace') {
+      if (start === end && before !== undefined && PAIRS[before] !== undefined && PAIRS[before] === after) {
+        e.preventDefault();
+        editInput(v.slice(0, start - 1) + v.slice(end + 1), start - 1);
+        return true;
+      }
+      return false;
+    }
+
+    const close = PAIRS[e.key];
+    // Step over a closer that is already there (auto-inserted earlier) instead of doubling it.
+    if (start === end && after === e.key && (CLOSERS.has(e.key) || (e.key === '"' && insideQuote(v, start)))) {
+      e.preventDefault();
+      editInput(v, start + 1);
+      return true;
+    }
+    if (close === undefined) {
+      return false;
+    }
+    if (start !== end) {
+      e.preventDefault();
+      editInput(v.slice(0, start) + e.key + v.slice(start, end) + close + v.slice(end), start + 1, end + 1);
+      return true;
+    }
+    // A bracket pairs wherever it is typed (Kibana: `(` before a word gives `()word`). A quote pairs
+    // only outside a word and an open phrase: not right before a word, never after a word
+    // character or a backslash escape, and not while closing an open phrase.
+    if (
+      e.key === '"' &&
+      ((after !== undefined && !/[\s)\]}]/.test(after)) ||
+        (before !== undefined && !/[\s(:]/.test(before)) ||
+        insideQuote(v, start))
+    ) {
+      return false;
+    }
+    e.preventDefault();
+    editInput(v.slice(0, start) + e.key + close + v.slice(end), start + 1);
+    return true;
+  };
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (handlePairKey(e)) {
+      return;
+    }
     if (!open || suggestions.length === 0) {
+      // Kibana (9.5.6): ArrowDown on a closed list does nothing; the list returns when typing or
+      // moving the caret.
       if (e.key === 'Enter') {
         commit();
       }
       return;
     }
 
+    // Kibana wraps both ways. ArrowUp with nothing highlighted is not handled by the list at all,
+    // so the caret moves to the start of the input (the native behaviour) and the list stays.
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setHighlightIdx((i) => Math.min(i + 1, suggestions.length - 1));
+      setHighlightIdx((i) => (i + 1) % suggestions.length);
       return;
     }
     if (e.key === 'ArrowUp') {
+      if (highlightIdx < 0) {
+        return;
+      }
       e.preventDefault();
-      setHighlightIdx((i) => Math.max(i - 1, -1));
+      setHighlightIdx(highlightIdx === 0 ? suggestions.length - 1 : highlightIdx - 1);
+      return;
+    }
+    // Kibana: Tab does not accept — it closes the list and the focus moves on natively.
+    if (e.key === 'Tab') {
+      setOpen(false);
+      setHighlightIdx(-1);
       return;
     }
     if (e.key === 'Escape') {
@@ -299,7 +487,7 @@ export function SearchBar({
       setHighlightIdx(-1);
       return;
     }
-    // Enter or Tab accepts the highlighted suggestion — matches Kibana's own KQL input (its
+    // Enter accepts the highlighted suggestion — matches Kibana's own KQL input (its
     // `index` state starts `null` and resets to `null` on every keystroke, only becoming non-null
     // via ArrowDown/ArrowUp; Enter checks `index !== null` before accepting, else it submits — see
     // query_string_input.tsx's onKeyDown). `highlightIdx` here is the same contract: -1 until the
@@ -309,7 +497,7 @@ export function SearchBar({
     // accepting inserted different text than the dropdown showed (see fieldSuggestions/
     // escapeKqlIdent), not that Enter could accept at all. With insert === display now guaranteed,
     // accepting via Enter can no longer silently rewrite the query.
-    if ((e.key === 'Enter' || e.key === 'Tab') && highlightIdx >= 0) {
+    if (e.key === 'Enter' && highlightIdx >= 0) {
       e.preventDefault();
       applySuggestion(suggestions[highlightIdx]);
       return;
@@ -320,6 +508,7 @@ export function SearchBar({
   };
 
   const onClear = () => {
+    cancelPendingSuggestions();
     setInputValue('');
     setParseError(null);
     setSuggestions([]);
@@ -335,6 +524,20 @@ export function SearchBar({
     }
   };
 
+  // Kibana refreshes the list whenever the caret moves without typing (arrow keys, Home/End, a
+  // click), so the suggestions always describe the spot the caret is at.
+  const refreshAtCaret = (el: HTMLInputElement) => {
+    computeSuggestions(el.value, el.selectionStart ?? el.value.length);
+  };
+  const onKeyUp = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+      refreshAtCaret(e.currentTarget);
+    }
+  };
+  const onClickInput = (e: React.MouseEvent<HTMLInputElement>) => {
+    refreshAtCaret(e.currentTarget);
+  };
+
   const onBlur = () => {
     // Delay close so that clicks on suggestion items fire first
     setTimeout(() => {
@@ -344,10 +547,15 @@ export function SearchBar({
     }, 150);
   };
 
+  // Keep the arrowed-to row visible in the scrolling list.
+  const scrollIntoViewIfNeeded = (el: HTMLLIElement | null) => {
+    el?.scrollIntoView?.({ block: 'nearest' });
+  };
+
   // ── Render ────────────────────────────────────────────────────────────────
 
   return (
-    <div className={styles.container}>
+    <div className={styles.container} data-testid="kql-search-bar">
       <div className={styles.inputWrapper}>
         <Icon name="search" className={styles.icon} />
         <input
@@ -356,9 +564,12 @@ export function SearchBar({
           value={inputValue}
           onChange={onInputChange}
           onKeyDown={onKeyDown}
+          onKeyUp={onKeyUp}
+          onClick={onClickInput}
           onFocus={onFocus}
           onBlur={onBlur}
           placeholder={placeholder}
+          aria-label="Search logs (KQL)"
           autoComplete="off"
           spellCheck={false}
         />
@@ -378,6 +589,7 @@ export function SearchBar({
                 key={idx}
                 role="option"
                 aria-selected={idx === highlightIdx}
+                ref={idx === highlightIdx ? scrollIntoViewIfNeeded : undefined}
                 className={`${styles.item} ${idx === highlightIdx ? styles.itemHighlight : ''}`}
                 onMouseDown={(e) => {
                   e.preventDefault(); // prevent blur before click
@@ -418,12 +630,36 @@ export function SearchBar({
             <pre className={styles.errorText}>{parseError}</pre>
           </div>
         )}
+        {!open && !parseError && unknownFields.length > 0 && (
+          <div className={styles.warnBox} role="status" data-testid="kql-unknown-field">
+            <Icon name="exclamation-triangle" size="sm" />
+            <span>
+              {unknownFields.length === 1 ? 'Field ' : 'Fields '}
+              {unknownFields.map((f, i) => (
+                <React.Fragment key={f}>
+                  {i > 0 ? ', ' : ''}
+                  <code>{f}</code>
+                </React.Fragment>
+              ))}{' '}
+              {unknownFields.length === 1 ? "doesn't" : "don't"} exist in the data view; the term is searched as text in the message
+              instead.
+            </span>
+          </div>
+        )}
       </div>
 
-      {/* Icon-only — condensed to fit the merged single-line toolbar (see LogsExplorer.tsx's
-          header row). Enter already commits the search (onKeyDown above); this is a visible
-          affordance for that, not the only way to trigger it. */}
-      <IconButton name="search" tooltip="Search (Enter)" aria-label="Search" onClick={commit} />
+      {/* Icon-only while the query is current — condensed to fit the merged single-line toolbar
+          (see LogsExplorer.tsx's header row). When the typed query differs from the one the
+          results reflect, it becomes a labelled "Update" button (Kibana's dirty-query cue,
+          DISC-SEARCH-02 / DISC-TIME-02) so it's obvious the results are stale. Enter still
+          commits either way. */}
+      {inputValue !== value ? (
+        <Button size="sm" icon="sync" variant="primary" tooltip="Run the edited query (Enter)" aria-label="Update query" onClick={commit}>
+          Update
+        </Button>
+      ) : (
+        <IconButton name="search" tooltip="Search (Enter)" aria-label="Search" onClick={commit} />
+      )}
     </div>
   );
 }
@@ -439,6 +675,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
   `,
   inputWrapper: css`
     flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
     background: ${theme.colors.background.secondary};
@@ -458,6 +695,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
   `,
   input: css`
     flex: 1;
+    min-width: 0;
     background: transparent;
     border: none;
     outline: none;
@@ -493,6 +731,23 @@ const getStyles = (theme: GrafanaTheme2) => ({
     border-radius: ${theme.shape.radius.default};
     box-shadow: ${theme.shadows.z2};
     padding: ${theme.spacing(1)};
+  `,
+  warnBox: css`
+    position: absolute;
+    top: calc(100% + 2px);
+    left: 0;
+    right: 0;
+    z-index: 1000;
+    display: flex;
+    align-items: flex-start;
+    gap: ${theme.spacing(0.75)};
+    padding: ${theme.spacing(0.75, 1)};
+    border: 1px solid ${theme.colors.warning.border};
+    border-radius: ${theme.shape.radius.default};
+    background: ${theme.colors.background.primary};
+    box-shadow: ${theme.shadows.z2};
+    color: ${theme.colors.warning.text};
+    font-size: ${theme.typography.bodySmall.fontSize};
   `,
   errorText: css`
     margin: 0;
@@ -537,7 +792,7 @@ const getStyles = (theme: GrafanaTheme2) => ({
   itemBadge: css`
     font-size: 10px;
     font-weight: ${theme.typography.fontWeightMedium};
-    padding: 1px 6px;
+    padding: 1px ${theme.spacing(0.75)};
     border-radius: 3px;
     flex-shrink: 0;
     min-width: 40px;
@@ -560,6 +815,10 @@ const getStyles = (theme: GrafanaTheme2) => ({
   `,
   badge_conjunction: css`
     background: ${theme.colors.secondary?.transparent ?? theme.colors.action.selected};
+    color: ${theme.colors.text.secondary};
+  `,
+  badge_recent: css`
+    background: ${theme.colors.action.selected};
     color: ${theme.colors.text.secondary};
   `,
   badge_mapkey: css`

@@ -14,10 +14,10 @@
  * such metadata — its keys live in row data — so it keeps this bounded, filter-scoped sample, paid
  * for only when the user actually opens the column (from either surface).
  *
- * Fetched keys are deliberately NOT published into FieldsContext's `fields`: they're sample-scoped
- * (a LIMIT-bounded read under the *current* filters/time range), so treating them as schema would
- * make transient, filter-dependent data look permanent — the opposite of what makes JSON paths safe
- * to publish. They live only in this module's cache, which both UI surfaces read through.
+ * Filter-scoped key lists (the popover / search bar) stay in this module's cache only. In addition,
+ * FieldsContext Phase D publishes an *unfiltered* sample of the latest rows' keys (capped at
+ * MAX_MAP_KEY_FIELDS per column) as ordinary fields so Map keys behave like Kibana's flattened
+ * `Col.key` fields; that list is cached here too (cacheKey 'fields').
  */
 
 import { TimeRange } from '@grafana/data';
@@ -25,8 +25,12 @@ import { buildMapKeysQuery, KeyDiscoveryOpts } from './introspection';
 import { runQueryRows } from '../data/runQuery';
 import { coarseTimeBucket } from './timeBucket';
 import { quoteString } from './queryBuilder';
-import { FieldModel } from './fieldModel';
+import { FieldModel, mapValueType } from './fieldModel';
 import { SourceConfig } from '../types';
+
+/** Keys per Map column published as first-class fields (FieldsContext Phase D) and listed in the
+ *  sidebar / filter builder / field statistics. */
+export const MAX_MAP_KEY_FIELDS = 100;
 
 export interface KeyEntry {
   key: string;
@@ -47,6 +51,10 @@ export interface LoadKeysOpts extends KeyDiscoveryOpts {
   timeRange: TimeRange;
   /** Caller-supplied hash of current filter state, so the cache key stays scoped per-page. */
   cacheKey: string;
+  /** Wider condition sets: when the first window held no rows at all, the widest one is tried once
+   *  (a sparse key set). A window with rows but no keys is an empty column and is never retried.
+   *  Skipped when absent. */
+  fallbackWindows?: string[][];
 }
 
 // Module-level cache, same lifetime/scoping approach as kql/_values.ts's valuesCache — plus a TTL
@@ -69,7 +77,7 @@ const inFlight = new Map<string, Promise<KeysResult>>();
 
 export function buildKeysCacheKey(uid: string, column: string, timeRange: TimeRange, opts: LoadKeysOpts): string {
   const bucket = coarseTimeBucket(timeRange);
-  return `${uid}:${column}:${opts.table}:${bucket}:${opts.cacheKey}`;
+  return `${uid}:${column}:${opts.table}:${bucket}:${opts.cacheKey}${opts.ordered === false ? ':any' : ''}`;
 }
 
 function isFresh(entry: CachedKeysResult): boolean {
@@ -92,6 +100,13 @@ export async function fetchMapKeys(config: SourceConfig, mapColumn: string, opts
   const rows = await runQueryRows({ datasourceUid: config.datasourceUid, sql, timeRange: opts.timeRange, op: 'mapKeys' });
   const keys: KeyEntry[] = rows.map((r) => ({ key: String(r['k'] ?? '') })).filter((k) => k.key.length > 0);
   const total = rows.length > 0 ? Number(rows[0]['total'] ?? 0) : 0;
+  if (keys.length === 0 && total === 0 && opts.fallbackWindows && opts.fallbackWindows.length > 0) {
+    // The window held no rows at all: widen once, straight to the widest (still time-bounded)
+    // window, so sparse keys aren't lost. A window with rows but no keys is an empty column and
+    // is never re-sampled (it used to cost one extra sample query per empty Map column).
+    const widest = opts.fallbackWindows[opts.fallbackWindows.length - 1];
+    return fetchMapKeys(config, mapColumn, { ...opts, conditions: widest, fallbackWindows: [] });
+  }
   return { keys, total };
 }
 
@@ -159,8 +174,11 @@ export function clearKeysCacheForTable(uid: string, table: string): void {
  * dotted-map-key fallback (sql/fields.ts), so all three converge on the same field identity for the
  * same key instead of each inventing their own.
  */
-export function buildMapKeyField(mapColumnName: string, entry: KeyEntry): FieldModel {
+export function buildMapKeyField(mapColumnName: string, entry: KeyEntry, mapType?: string): FieldModel {
+  // The value type of the parent Map, for the field's type tooltip (e.g. `String`).
+  const rawType = mapValueType(mapType);
   return {
+    ...(rawType ? { rawType } : {}),
     id: `map:${mapColumnName}:${entry.key}`,
     name: entry.key,
     displayName: `${mapColumnName}.${entry.key}`,
